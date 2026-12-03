@@ -1,6 +1,6 @@
 {
   "name": "@vistta/js-native",
-  "version": "1.0.0-beta.0",
+  "version": "1.0.0-beta.1",
   "description": "Vistta.js native app runtime for Android and desktop platforms using Tauri",
   "main": "index.js",
   "exports": {
