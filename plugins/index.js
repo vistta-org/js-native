@@ -4,6 +4,7 @@ export * as Haptics from "@tauri-apps/plugin-haptics";
 export * as Notification from "@tauri-apps/plugin-notification";
 export * as Accessibility from "./accessibility.js";
 export * as Clipboard from "./clipboard.js";
+export * as DeviceEngine from "./device-engine.js";
 export * as Filesystem from "./filesystem/index.js";
 export * as Net from "./net/index.js";
 export * as Pinned from "./pinned.js";

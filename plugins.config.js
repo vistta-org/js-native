@@ -34,10 +34,23 @@ export const DIRECTORY_SYNC_PLUGIN = {
   permissions: ["directory-sync:default"],
 };
 
+// Encrypted device database and offline access gate. The keystore is
+// implemented for Windows (DPAPI) and Android (Android Keystore); other
+// desktops report `keystore-unavailable`.
+export const DEVICE_ENGINE_PLUGIN = {
+  id: "device-engine",
+  crate: "tauri-plugin-device-engine",
+  version: "1",
+  path: "./rust/plugins/device-engine",
+  platforms: ["desktop", "android"],
+  permissions: ["device-engine:default"],
+};
+
 export const PLUGINS = [
   VISTTA_PLUGIN,
   PRIVILEGED_CLIPBOARD_PLUGIN,
   DIRECTORY_SYNC_PLUGIN,
+  DEVICE_ENGINE_PLUGIN,
   {
     id: "autostart",
     crate: "tauri-plugin-autostart",
@@ -144,6 +157,8 @@ export const PLUGINS = [
       "notification:allow-is-permission-granted",
       "notification:allow-request-permission",
       "notification:allow-notify",
+      "notification:allow-cancel",
+      "notification:allow-get-pending",
       "notification:allow-create-channel",
       "notification:allow-list-channels",
     ],

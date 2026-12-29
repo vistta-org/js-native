@@ -197,7 +197,7 @@ Derives a versioned destination filename for an artifact produced by `build()`. 
 
 Whitespace and reserved filesystem characters (`/ \ : * ? " < > |`) in `appName` and `version` are collapsed to a single `-` so the filename is safe on Windows, macOS, and Linux.
 
-Derived names are lowercased. An explicit `name` (the CLI's `--name`) replaces the app-name/version prefix and preserves its casing. For example, `--name=vistta-connect --target=exe` produces `vistta-connect-setup.exe` and `vistta-connect.exe`, not two files competing for the same destination. Existing output files are not removed automatically, so older `-release.exe` or `-release.apk` files can remain after rebuilding.
+Derived names are lowercased. An explicit `name` (the CLI's `--name`) replaces the app-name/version prefix and preserves its casing. For example, `--name=my-app --target=exe` produces `my-app-setup.exe` and `my-app.exe`, not two files competing for the same destination. Existing output files are not removed automatically, so older `-release.exe` or `-release.apk` files can remain after rebuilding.
 
 ## Cross-compilation
 
@@ -226,8 +226,8 @@ When `crossCompile` is set:
 The Rust target triple must be installed beforehand (`rustup target add
 x86_64-pc-windows-gnu`) and the cross-linker / bundler tools must be available
 (MinGW-w64 for linking, NSIS for `.exe` setup installers, WiX under Wine for
-`.msi`). See the `Dockerfile.build` in the Connect app for a working example of
-a Linux container that builds Linux + Android + Windows artifacts.
+`.msi`). One Linux container with these tools can build Linux, Android, and
+Windows artifacts.
 
 ## Bundle targets
 
@@ -310,10 +310,9 @@ Open points:
 
 **Status: partially implemented.** The desktop runtime registers the official
 autostart plugin and exposes `System.enableAutostart()`,
-`System.disableAutostart()` and `System.isAutostartEnabled()`. Code Hub offers
-the opt-in setting on Windows/Linux and reads its state from the OS.
+`System.disableAutostart()` and `System.isAutostartEnabled()`.
 Registration is off by default; enabling it launches the app normally at login.
-The outline below remains the follow-up plan for Connect integration,
+The outline below remains the follow-up plan for app integration,
 Windows/Linux-only native registration, and hidden `--autostart` launches.
 
 ### Decisions
@@ -390,15 +389,14 @@ point at the temporary mount point.
 Toolchain note: `tauri-plugin-autostart` 2.x requires Rust ≥ 1.90 — verify the
 host/build-container toolchain before landing.
 
-### App integration (Connect)
+### App integration
 
-- A "Run on startup" switch in System settings, shown only when
+- An app shows its "Run on startup" switch only when
   `window.platform === "desktop"` and the host OS is Windows/Linux (hidden on
   macOS), and only when background mode is available.
-- Toggling calls `System.enableAutostart()` / `System.disableAutostart()`
-  through the system provider's action pattern; the switch state comes from
-  `isAutostartEnabled()` probed on mount and refreshed after each toggle.
-- Five-language labels (en/pt/es/fr/de) following the existing label set.
+- Toggling calls `System.enableAutostart()` / `System.disableAutostart()`; the
+  switch state comes from `isAutostartEnabled()` probed on mount and refreshed
+  after each toggle.
 
 ### Acceptance
 
@@ -413,7 +411,7 @@ host/build-container toolchain before landing.
 - `buildDir/` regeneration stays clean — the feature is expressed entirely
   through the registry and generators, with no hand-edited generated files.
 - Docs to update when it ships: the `System` section and plugin table in this
-  README, plus the Connect README's feature list.
+  README.
 
 ## Native extension roadmap
 
@@ -557,6 +555,11 @@ background scheduler (see [Scheduler](#scheduler) below).
   recoverable replacement, retained old copies, cancellation, and Android SAF
   tree grants. Bounded Android operations hold a `dataSync` foreground-service
   lease. Its permissions are generated into the host capability file.
+- `tauri-plugin-device-engine` (at `rust/plugins/device-engine/`) — the
+  encrypted device database and offline access gate. Desktop
+  only; the keystore is implemented for Windows (DPAPI). Its build script
+  compiles sqlite3mc from the `sqlite3mc-src` crate, so a desktop build needs
+  a C compiler. Its permissions are generated into the host capability file.
 - `patchAndroidStrings` — keeps launcher label + activity title in sync with
   `tauri.conf.json`
 - `patchAndroidManifest` — sets the generated main activity to
@@ -615,6 +618,12 @@ background scheduler (see [Scheduler](#scheduler) below).
   must keep their vault unlocked. No credential is persisted in the
   native service. Generated manifest entries are removed when the flag is off.
   This integration has not been verified on an Android device.
+- Android `app.exactAlarms: true` — adds `USE_EXACT_ALARM` (and
+  `SCHEDULE_EXACT_ALARM` up to API 32) to the generated Android manifest, so
+  notifications scheduled with the notification plugin's `schedule` fire at
+  their exact time, also while the device idles. Without it Android may delay
+  them. Google Play allows `USE_EXACT_ALARM` only for calendar and alarm apps.
+  It is off by default; the entries are removed when the flag is off.
 - Desktop `app.background: true` — keeps the app alive in the background (tray
   icon + hide-on-close). The `tray-icon` Cargo feature is conditionally added.
   The tray menu is dynamic: JS publishes quick-actions via `Accessibility.setShortcuts`
@@ -820,8 +829,68 @@ unbounded WebView task durable or bypass Android background-start restrictions.
 
 The Rust implementation and Android Kotlin module have compile coverage, and
 desktop recovery behavior has focused tests. Real Linux filesystems and Android
-SAF providers still require the documented interruption/revocation field matrix;
-Connect Sync rules remain disabled until that evidence and reconciliation exist.
+SAF providers still require the documented interruption/revocation field matrix.
+Apps should keep directory sync disabled on them until that evidence exists.
+
+### Device Engine
+
+`DeviceEngine` keeps one encrypted SQLite database per partition (server
+origin, account, and device) and applies the offline access gate. JavaScript
+never receives a key.
+
+```javascript
+import { DeviceEngine } from "@vistta/js-native/plugins";
+
+const partition = { origin: location.origin, account: accountId, device: deviceId };
+await DeviceEngine.refresh(partition); // after each successful authenticated refresh
+const { columns, rows } = await DeviceEngine.query(partition, "SELECT id FROM notes WHERE title = ?", ["a"]);
+await DeviceEngine.wipe(partition); // sign-out, device removal, account recovery
+```
+
+- `refresh` records the time of a successful authenticated refresh. It creates
+  the partition when it has no key. `open` opens an existing partition and
+  never creates one. `status`, `close`, and `usage` (sizes in bytes) complete
+  the API.
+- A partition locks 7 days (`LOCK_AFTER`) after its last refresh. While
+  locked, every call that needs the key rejects with code `locked`
+  (`DeviceEngine.isLocked(error)`). The next `refresh` unlocks it.
+- The engine generates a random 256-bit key per partition and stores it only
+  wrapped by the OS keystore. It derives separate keys for the database and
+  for file chunks with HKDF-SHA256. The database uses sqlite3mc
+  (ChaCha20-Poly1305 pages) with temporary storage in memory.
+- `wipe` deletes the wrapped key first, then the data. Data left after a
+  failed deletion cannot be decrypted, and the next `refresh` removes it.
+- `wipeAccount(origin, account)` wipes every partition of the account on the
+  origin, without a device ID. Each partition folder stores only a SHA-256
+  tag of the origin and account, not the IDs.
+- Synchronized tables: `defineTable`, `dropTable`, `syncState`,
+  `setTableError`, and `applyPage`. JavaScript sends structured definitions
+  and change pages; the engine builds all write SQL. Each table has a view
+  with its logical names for `query`. `applyPage` applies a page and its
+  cursor in one transaction, keeps rows with a higher sequence, keeps
+  removals as tombstones until the cursor passes them, and ends a full pull
+  by deleting the rows that it did not send. A new epoch restarts every
+  table.
+- `offlineChoices` and `setOfflineChoices` keep a list of names in plain
+  text in the partition folder, so they can be read while it is locked.
+- `query` runs one statement. An SQLite authorizer allows only reads, so
+  writes, pragmas, `ATTACH`, and the sqlite3mc functions reject with code
+  `query-denied`.
+- Errors carry a `code`: `invalid-argument`, `missing`, `locked`,
+  `keystore-unavailable`, `keystore-failed`, `unreadable`, `query-denied`,
+  `query-failed`, `sqlite`, `io`, `unavailable`, or `unsupported`.
+- Platforms: the plugin builds on desktop and Android. Windows (DPAPI,
+  current user), Android (Android Keystore), macOS (Keychain), and Linux
+  (Secret Service) have a keystore. The macOS and Linux keystores are not
+  built or verified. On Android the Kotlin class wraps
+  partition keys with one AES-256-GCM Keystore key that requires an
+  unlocked device (API 28+), and refuses without a secure lock screen.
+  On macOS and Linux the `keyring` crate keeps one 256-bit wrapping key
+  (service `<app identifier>.device-engine`, account `wrapping-key.v1`),
+  and partition keys are wrapped with XChaCha20-Poly1305. Without a
+  Secret Service, Linux reports `keystore-unavailable`.
+  Data lives in the local (not roaming) app data folder under
+  `device-engine/`. Tests: `cargo test` in `rust/plugins/device-engine/`.
 
 ### Haptics
 
@@ -1339,6 +1408,7 @@ See `plugins.config.js` for the canonical list. As of writing:
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
 | `tauri-plugin-vistta`                      | Android background scheduler, fetch, socket, and standard clipboard bridge (runtime-owned, at `rust/plugin/`) |
 | `tauri-plugin-vistta-privileged-clipboard` | Android Shizuku/Sui clipboard monitor (runtime-owned, at `rust/privileged-clipboard-plugin/`)                 |
+| `tauri-plugin-device-engine`               | Encrypted device database and offline access gate (runtime-owned, at `rust/plugins/device-engine/`)           |
 | `tauri-plugin-audio-recorder`              | Cross-platform microphone recording (WAV on desktop, M4A on mobile)                                           |
 | `tauri-plugin-clipboard-manager`           | Clipboard access (read/write text, images, HTML; clear)                                                       |
 | `tauri-plugin-dialog`                      | Native dialogs                                                                                                |

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-set-table-error"
+description = "Enables the set_table_error command without any pre-configured scope."
+commands.allow = ["set_table_error"]
+
+[[permission]]
+identifier = "deny-set-table-error"
+description = "Denies the set_table_error command without any pre-configured scope."
+commands.deny = ["set_table_error"]

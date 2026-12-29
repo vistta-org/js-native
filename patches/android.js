@@ -75,6 +75,8 @@ export async function patchBuildTask(targetDir, config) {
 const ASSIST_MARKER = "<!-- vistta:assistant -->";
 const AUTOFILL_BEGIN = "<!-- vistta:autofill:begin -->";
 const AUTOFILL_END = "<!-- vistta:autofill:end -->";
+const EXACT_ALARMS_BEGIN = "<!-- vistta:exact-alarms:begin -->";
+const EXACT_ALARMS_END = "<!-- vistta:exact-alarms:end -->";
 
 /**
  * Patches Tauri's generated `AndroidManifest.xml`:
@@ -82,6 +84,8 @@ const AUTOFILL_END = "<!-- vistta:autofill:end -->";
  * - when `config.app.assistant` is set, an ASSIST intent-filter on the main
  *   activity so the app can be picked as the system Digital Assistant app
  *   (long-press power / assistant gesture). Idempotent via a marker comment.
+ * - when `config.app.exactAlarms` is set, the exact alarm permissions, so
+ *   scheduled notifications fire at their time also while the device idles.
  * @param {string} targetDir
  * @param {any} [config]
  */
@@ -116,6 +120,15 @@ export async function patchAndroidManifest(targetDir, config) {
     content = content.replace(new RegExp(`\\s*${ASSIST_MARKER}[\\s\\S]*?</intent-filter>`), "");
   }
   content = content.replace(new RegExp(`\\s*${AUTOFILL_BEGIN}[\\s\\S]*?${AUTOFILL_END}`, "g"), "");
+  content = content.replace(new RegExp(`\\s*${EXACT_ALARMS_BEGIN}[\\s\\S]*?${EXACT_ALARMS_END}`, "g"), "");
+  if (config?.app?.exactAlarms) {
+    // USE_EXACT_ALARM exists from API 33; API 31 and 32 grant SCHEDULE_EXACT_ALARM by default.
+    const permissions = `${EXACT_ALARMS_BEGIN}
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    ${EXACT_ALARMS_END}`;
+    content = content.replace(/(\s*)<application\b/, `\n    ${permissions}$1<application`);
+  }
   if (config?.app?.autofill) {
     // Android 11+ package visibility: needed to read target apps' signing certificates.
     const queries = `${AUTOFILL_BEGIN}

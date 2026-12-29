@@ -1,0 +1,19 @@
+[default]
+description = "Allows the encrypted device database and its offline access gate."
+permissions = [
+  "allow-status",
+  "allow-refresh",
+  "allow-open",
+  "allow-close",
+  "allow-wipe",
+  "allow-wipe-account",
+  "allow-query",
+  "allow-usage",
+  "allow-define-table",
+  "allow-drop-table",
+  "allow-sync-state",
+  "allow-set-table-error",
+  "allow-apply-page",
+  "allow-offline-choices",
+  "allow-set-offline-choices",
+]

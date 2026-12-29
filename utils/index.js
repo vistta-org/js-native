@@ -37,7 +37,7 @@ export async function getInfo(config) {
 }
 
 /**
- * Returns the base app identifier (e.g. `org.vistta.connect`). This is the
+ * Returns the base app identifier (e.g. `com.example.app`). This is the
  * value used for the Tauri `identifier` in `tauri.conf.json`, the Android
  * `namespace`, and the Kotlin package path — all of which must stay stable
  * across dev/release so `tauri android init`'s generated source tree doesn't

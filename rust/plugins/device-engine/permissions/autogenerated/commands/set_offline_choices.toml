@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-set-offline-choices"
+description = "Enables the set_offline_choices command without any pre-configured scope."
+commands.allow = ["set_offline_choices"]
+
+[[permission]]
+identifier = "deny-set-offline-choices"
+description = "Denies the set_offline_choices command without any pre-configured scope."
+commands.deny = ["set_offline_choices"]

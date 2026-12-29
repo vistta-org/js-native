@@ -358,8 +358,8 @@ test("Windows installer and application destinations are distinct with or withou
   ];
   const options = { appName: "Example", version: "0.0.1", type: /** @type {const} */ ("release") };
   assert.deepEqual(
-    sources.map((sourcePath) => artifactName({ ...options, name: "vistta-connect", sourcePath })),
-    ["vistta-connect.msi", "vistta-connect-setup.exe", "vistta-connect.exe"],
+    sources.map((sourcePath) => artifactName({ ...options,     name: "my-app", sourcePath })),
+        ["my-app.msi", "my-app-setup.exe", "my-app.exe"],
   );
   assert.deepEqual(
     sources.map((sourcePath) => artifactName({ ...options, sourcePath })),
