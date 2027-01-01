@@ -848,6 +848,29 @@ mod tests {
     }
 
     #[test]
+    fn a_list_field_is_stored_as_json_and_answers_has() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = partition("a");
+        engine.refresh(&device, T0).unwrap();
+        let table = serde_json::from_value(json!({ "type": "data_1", "version": "data-1", "fields": { "f_1": { "type": "list" } } })).unwrap();
+        engine.define_table(&device, &table, T0).unwrap();
+        let change = |id: i64, values: serde_json::Value| {
+            json!({ "id": id, "seq": id, "record": { "id": id, "user": 1, "f_1": values,
+                "created": "2026-12-01T00:00:00.000Z", "updated": "2026-12-01T00:00:00.000Z" } })
+        };
+        let page = json!({ "type": "data_1", "epoch": "e1", "more": false, "full": true, "from": null, "cursor": [3, 3],
+            "changes": [change(1, json!([1, 2])), change(2, json!([12])), change(3, json!(null))] });
+        engine.apply_page(&device, &serde_json::from_value(page).unwrap(), T0).unwrap();
+
+        // The SQL that sdk/query.js compiles for `has`.
+        let has = "SELECT id FROM data_1 WHERE EXISTS (SELECT 1 FROM json_each(CAST(f_1 AS TEXT)) AS j WHERE j.value = ?) ORDER BY id";
+        assert_eq!(engine.query(&device, has, &[json!(2)], T0).unwrap().rows, vec![vec![json!(1)]]);
+        assert_eq!(engine.query(&device, has, &[json!(12)], T0).unwrap().rows, vec![vec![json!(2)]]);
+        assert_eq!(count(&engine, &device, "SELECT f_1 FROM data_1 WHERE id = 1"), json!("[1,2]"));
+    }
+
+    #[test]
     fn an_epoch_change_restarts_every_table() {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::new(root.path().into());

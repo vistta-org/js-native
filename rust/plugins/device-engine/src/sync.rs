@@ -485,7 +485,7 @@ pub(crate) fn columns_of(definition: &TableDefinition) -> Result<Vec<Column>, En
 /// Stores values as the server does, so the same compiled queries run on both.
 fn column_type(kind: &str) -> Option<&'static str> {
     Some(match kind {
-        "string" | "date" | "object" | "refs" => "TEXT",
+        "string" | "date" | "object" | "refs" | "list" => "TEXT",
         "number" | "boolean" | "ref" => "INTEGER",
         "real" => "REAL",
         _ => return None,
@@ -533,7 +533,7 @@ fn record_params(id: i64, record: &Map<String, Value>, columns: &[Column], lenie
             ("string" | "date", Value::String(_)) | ("number" | "real", Value::Number(_)) => Some(value.clone()),
             ("ref", Value::Number(number)) if number.is_i64() => Some(value.clone()),
             ("boolean", Value::Bool(flag)) => Some(Value::from(*flag as i64)),
-            ("object" | "refs", _) => Some(Value::from(value.to_string())),
+            ("object" | "refs" | "list", _) => Some(Value::from(value.to_string())),
             _ => None,
         };
         params.push(keep(stored.ok_or_else(|| wrong(&column.name)))?);
