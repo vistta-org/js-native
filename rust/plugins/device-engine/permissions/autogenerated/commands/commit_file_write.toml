@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-commit-file-write"
+description = "Enables the commit_file_write command without any pre-configured scope."
+commands.allow = ["commit_file_write"]
+
+[[permission]]
+identifier = "deny-commit-file-write"
+description = "Denies the commit_file_write command without any pre-configured scope."
+commands.deny = ["commit_file_write"]

@@ -19,6 +19,9 @@ use unicode_normalization::UnicodeNormalization;
 const MAX_PAGE_SIZE: usize = 256;
 const MAX_READ_SIZE: usize = 1024 * 1024;
 const RECOVERY_DIRECTORY: &str = ".vistta-sync-recovery";
+const RETENTION_MILLIS: i64 = 30 * 24 * 60 * 60 * 1000;
+// Recovery must not restore a removal that is still running.
+static REMOVAL: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 pub struct DirectorySyncState {
@@ -52,6 +55,20 @@ struct RecoveryManifest {
     target: String,
     created_at: i64,
     expected: Option<FileFingerprint>,
+    #[serde(default)]
+    removal: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveResult {
+    removed: bool,
+    backup_retained: bool,
+}
+
+#[derive(Serialize)]
+pub struct CreateFolderResult {
+    created: bool,
 }
 
 #[derive(Serialize)]
@@ -72,6 +89,8 @@ pub struct RootCapabilities {
     foreground_lifecycle: bool,
     watch: bool,
     stable_identity: bool,
+    recoverable_removal: bool,
+    folder_creation: bool,
     supported: bool,
 }
 
@@ -177,6 +196,8 @@ pub fn probe_root(root: String) -> Result<RootCapabilities, String> {
         foreground_lifecycle: false,
         watch: true,
         stable_identity: cfg!(unix),
+        recoverable_removal: true,
+        folder_creation: true,
         supported: true,
     })
 }
@@ -403,6 +424,7 @@ pub fn begin_write(
         target: relative_path,
         created_at: Utc::now().timestamp_millis(),
         expected: expected.clone(),
+        removal: false,
     };
     write_durable(
         &operation_directory.join("manifest.json"),
@@ -549,8 +571,158 @@ fn discard_write(write: PendingWrite) -> Result<(), String> {
     sync_directory(&write.root.join(RECOVERY_DIRECTORY))
 }
 
+/// Removes a file, given its fingerprint and hash, by moving it to the recovery area, or an empty folder.
+#[tauri::command(async)]
+pub fn remove_entry(
+    root: String,
+    relative_path: String,
+    expected: Option<FileFingerprint>,
+    sha256: Option<String>,
+) -> Result<RemoveResult, String> {
+    let _removal = REMOVAL.lock().map_err(lock_error)?;
+    let root = canonical_root(&root)?;
+    match (expected, sha256) {
+        (Some(expected), Some(sha256)) => remove_file(&root, relative_path, expected, &sha256),
+        (None, None) => remove_folder(&root, &relative_path),
+        _ => Err("Removing a file requires its fingerprint and hash".into()),
+    }
+}
+
+#[tauri::command]
+pub fn create_folder(root: String, relative_path: String) -> Result<CreateFolderResult, String> {
+    let root = canonical_root(&root)?;
+    assert_outside_recovery(&relative_path)?;
+    let (target, parent) = resolve_parent(&root, &relative_path)?;
+    let created = match fs::create_dir(&target) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            assert_directory(&fs::symlink_metadata(&target).map_err(io_error)?)
+                .map_err(|_| "Sync folder name is already used by another entry".to_string())?;
+            false
+        }
+        Err(error) => return Err(io_error(error)),
+    };
+    sync_directory(&parent)?;
+    Ok(CreateFolderResult { created })
+}
+
+fn remove_folder(root: &Path, relative_path: &str) -> Result<RemoveResult, String> {
+    assert_outside_recovery(relative_path)?;
+    let (target, parent) = resolve_parent(root, relative_path)?;
+    assert_directory(&fs::symlink_metadata(&target).map_err(io_error)?)
+        .map_err(|_| "Sync target is not a folder".to_string())?;
+    // The file system refuses this atomically when the folder has any content.
+    fs::remove_dir(&target).map_err(io_error)?;
+    sync_directory(&parent)?;
+    Ok(RemoveResult {
+        removed: true,
+        backup_retained: false,
+    })
+}
+
+fn remove_file(
+    root: &Path,
+    relative_path: String,
+    expected: FileFingerprint,
+    sha256: &str,
+) -> Result<RemoveResult, String> {
+    assert_outside_recovery(&relative_path)?;
+    let (target, target_parent) = resolve_target(root, &relative_path)?;
+    assert_target_precondition(&target, Some(&expected))?;
+
+    let recovery_root = recovery_root(root)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let operation_directory = recovery_root.join(&id);
+    fs::create_dir(&operation_directory).map_err(io_error)?;
+    let backup = operation_directory.join("old");
+
+    let moved = (|| {
+        sync_directory(&recovery_root)?;
+        let manifest = RecoveryManifest {
+            id: id.clone(),
+            target: relative_path.clone(),
+            created_at: Utc::now().timestamp_millis(),
+            expected: Some(expected.clone()),
+            removal: true,
+        };
+        write_durable(
+            &operation_directory.join("manifest.json"),
+            &serde_json::to_vec(&manifest).map_err(|error| error.to_string())?,
+        )?;
+        assert_content(root, &relative_path, &expected, sha256)?;
+        fs::rename(&target, &backup).map_err(io_error)
+    })();
+    if let Err(error) = moved {
+        // A failed rename can still have moved the file; recovery then restores it.
+        if matches!(backup.try_exists(), Ok(false)) {
+            let _ = fs::remove_dir_all(&operation_directory);
+        }
+        return Err(error);
+    }
+
+    let committed = (|| {
+        sync_directory(&target_parent)?;
+        sync_directory(&operation_directory)?;
+        let retained = format!("{RECOVERY_DIRECTORY}/{id}/old");
+        assert_content(root, &retained, &expected, sha256)?;
+        create_marker(&operation_directory, "committed")
+    })();
+    if let Err(error) = committed {
+        let _ = fs::remove_file(operation_directory.join("committed"));
+        // A failed restore leaves an uncommitted removal, which recovery restores later.
+        let _ = restore_removed(&operation_directory, &target, &target_parent);
+        return Err(error);
+    }
+    Ok(RemoveResult {
+        removed: true,
+        backup_retained: true,
+    })
+}
+
+/// Puts a removed file back, never over another entry. Returns false when the name is taken.
+fn restore_removed(
+    operation_directory: &Path,
+    target: &Path,
+    target_parent: &Path,
+) -> Result<bool, String> {
+    let backup = operation_directory.join("old");
+    if fs::symlink_metadata(target).is_ok() {
+        return Ok(false);
+    }
+    match fs::hard_link(&backup, target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        // Some file systems have no hard links.
+        Err(_) => fs::rename(&backup, target).map_err(io_error)?,
+    }
+    sync_directory(target_parent)?;
+    fs::remove_dir_all(operation_directory).map_err(io_error)?;
+    Ok(true)
+}
+
+fn assert_content(
+    root: &Path,
+    relative_path: &str,
+    expected: &FileFingerprint,
+    sha256: &str,
+) -> Result<(), String> {
+    let current = hash_open_file(root, relative_path, &AtomicBool::new(false))?;
+    if current.fingerprint != *expected || !current.sha256.eq_ignore_ascii_case(sha256) {
+        return Err("Sync target changed".into());
+    }
+    Ok(())
+}
+
+fn assert_outside_recovery(relative_path: &str) -> Result<(), String> {
+    if validate_relative_path(relative_path)?[0].eq_ignore_ascii_case(RECOVERY_DIRECTORY) {
+        return Err("The recovery area cannot be changed".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn recover_root(root: String) -> Result<RecoveryResult, String> {
+    let _removal = REMOVAL.lock().map_err(lock_error)?;
     let root = canonical_root(&root)?;
     let recovery_root = root.join(RECOVERY_DIRECTORY);
     if !recovery_root.exists() {
@@ -595,18 +767,39 @@ pub fn recover_root(root: String) -> Result<RecoveryResult, String> {
             result.ambiguous.push(manifest.id);
             continue;
         }
-        let (target, target_parent) = resolve_target(&root, &manifest.target)?;
         let staged = operation_directory.join("new");
         let backup = operation_directory.join("old");
         let committed = operation_directory.join("committed").exists();
+        let expired = Utc::now().timestamp_millis() - manifest.created_at >= RETENTION_MILLIS;
+        if manifest.removal {
+            if committed {
+                if expired {
+                    fs::remove_dir_all(&operation_directory).map_err(io_error)?;
+                    result.discarded.push(manifest.id);
+                }
+            } else if !backup.exists() {
+                fs::remove_dir_all(&operation_directory).map_err(io_error)?;
+                result.discarded.push(manifest.id);
+            } else if resolve_target(&root, &manifest.target).is_ok_and(|(target, parent)| {
+                restore_removed(&operation_directory, &target, &parent).unwrap_or(false)
+            }) {
+                result.repaired.push(manifest.id);
+            } else {
+                result.ambiguous.push(manifest.id);
+            }
+            continue;
+        }
+        // A removed or replaced parent folder must not stop the recovery of everything else.
+        let Ok((target, target_parent)) = resolve_target(&root, &manifest.target) else {
+            result.ambiguous.push(manifest.id);
+            continue;
+        };
         let backup_moved = operation_directory.join("backup-moved").exists();
         let prepared = operation_directory.join("prepared").exists();
 
         if committed {
             if target.exists() {
-                if Utc::now().timestamp_millis() - manifest.created_at
-                    >= 30_i64 * 24 * 60 * 60 * 1000
-                {
+                if expired {
                     fs::remove_dir_all(&operation_directory).map_err(io_error)?;
                     result.discarded.push(manifest.id);
                 }
@@ -779,6 +972,17 @@ fn resolve_existing(root: &Path, relative_path: &str) -> Result<PathBuf, String>
 }
 
 fn resolve_target(root: &Path, relative_path: &str) -> Result<(PathBuf, PathBuf), String> {
+    let (target, parent) = resolve_parent(root, relative_path)?;
+    if let Ok(metadata) = fs::symlink_metadata(&target) {
+        if !metadata.is_file() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+            return Err("Sync target is not a regular file".into());
+        }
+    }
+    Ok((target, parent))
+}
+
+/// The entry path and its parent folder, which must exist below the root without links.
+fn resolve_parent(root: &Path, relative_path: &str) -> Result<(PathBuf, PathBuf), String> {
     let parts = validate_relative_path(relative_path)?;
     let mut parent = root.to_path_buf();
     for part in &parts[..parts.len() - 1] {
@@ -793,11 +997,6 @@ fn resolve_target(root: &Path, relative_path: &str) -> Result<(PathBuf, PathBuf)
         return Err("Sync target escapes its selected root".into());
     }
     let target = parent.join(parts.last().expect("validated path has a final component"));
-    if let Ok(metadata) = fs::symlink_metadata(&target) {
-        if !metadata.is_file() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
-            return Err("Sync target is not a regular file".into());
-        }
-    }
     Ok((target, parent))
 }
 
@@ -1093,6 +1292,165 @@ mod tests {
         assert_eq!(hash.fingerprint.size, 6);
     }
 
+    fn snapshot(root: &Path, path: &str) -> (FileFingerprint, String) {
+        let root = canonical_root(&root.to_string_lossy()).unwrap();
+        let hash = hash_open_file(&root, path, &AtomicBool::new(false)).unwrap();
+        (hash.fingerprint, hash.sha256)
+    }
+
+    fn operations(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root.join(RECOVERY_DIRECTORY))
+            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    fn remove(root: &str, path: &str, content: Option<(FileFingerprint, String)>) -> bool {
+        let (expected, sha256) = content.unzip();
+        remove_entry(root.into(), path.into(), expected, sha256).is_ok()
+    }
+
+    #[test]
+    fn a_removed_file_is_retained_and_never_resurrected() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_string_lossy().into_owned();
+        fs::create_dir(temporary.path().join("folder")).unwrap();
+        fs::write(temporary.path().join("folder/file.txt"), b"vistta").unwrap();
+        let content = snapshot(temporary.path(), "folder/file.txt");
+
+        assert!(remove(&root, "folder/file.txt", Some(content)));
+        assert!(!temporary.path().join("folder/file.txt").exists());
+        let operation = operations(temporary.path()).remove(0);
+        assert_eq!(fs::read(operation.join("old")).unwrap(), b"vistta");
+
+        // The emptied folder can go, and its absence must not break later recovery.
+        assert!(remove(&root, "folder", None));
+        let result = recover_root(root.clone()).unwrap();
+        assert!(result.repaired.is_empty() && result.ambiguous.is_empty());
+        assert_eq!(fs::read(operation.join("old")).unwrap(), b"vistta");
+
+        let manifest_path = operation.join("manifest.json");
+        let mut manifest: RecoveryManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest.created_at -= RETENTION_MILLIS;
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(recover_root(root).unwrap().discarded.len(), 1);
+        assert!(operations(temporary.path()).is_empty());
+    }
+
+    #[test]
+    fn a_removal_is_refused_unless_the_file_is_unchanged_and_can_be_retained() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_string_lossy().into_owned();
+        let file = temporary.path().join("file.txt");
+        fs::write(&file, b"before").unwrap();
+        let (fingerprint, sha256) = snapshot(temporary.path(), "file.txt");
+        let other = format!("{:x}", Sha256::digest(b"other"));
+
+        assert!(!remove(
+            &root,
+            "file.txt",
+            Some((fingerprint.clone(), other))
+        ));
+        assert!(!remove(&root, "file.txt", None));
+        assert!(remove_entry(root.clone(), "file.txt".into(), None, Some(sha256.clone())).is_err());
+        fs::write(&file, b"after the check").unwrap();
+        assert!(!remove(&root, "file.txt", Some((fingerprint, sha256))));
+        assert_eq!(fs::read(&file).unwrap(), b"after the check");
+        assert!(operations(temporary.path()).is_empty());
+
+        fs::remove_dir(temporary.path().join(RECOVERY_DIRECTORY)).unwrap();
+        fs::write(temporary.path().join(RECOVERY_DIRECTORY), b"taken").unwrap();
+        let content = snapshot(temporary.path(), "file.txt");
+        assert!(!remove(&root, "file.txt", Some(content)));
+        assert_eq!(fs::read(&file).unwrap(), b"after the check");
+    }
+
+    #[test]
+    fn recovery_restores_an_uncommitted_removal_without_overwriting() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_string_lossy().into_owned();
+        let file = temporary.path().join("file.txt");
+        // The three states a crash can leave: manifest only, file moved, and name taken again.
+        let interrupted = |moved: bool| {
+            let id = uuid::Uuid::new_v4().to_string();
+            let operation = recovery_root(temporary.path()).unwrap().join(&id);
+            fs::create_dir(&operation).unwrap();
+            let manifest = RecoveryManifest {
+                id: id.clone(),
+                target: "file.txt".into(),
+                created_at: 0,
+                expected: None,
+                removal: true,
+            };
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            write_durable(&operation.join("manifest.json"), &bytes).unwrap();
+            if moved {
+                write_durable(&operation.join("old"), b"old").unwrap();
+            }
+            (id, operation)
+        };
+
+        fs::write(&file, b"old").unwrap();
+        let (id, _) = interrupted(false);
+        assert_eq!(recover_root(root.clone()).unwrap().discarded, vec![id]);
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+
+        fs::remove_file(&file).unwrap();
+        let (id, _) = interrupted(true);
+        assert_eq!(recover_root(root.clone()).unwrap().repaired, vec![id]);
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert!(operations(temporary.path()).is_empty());
+
+        fs::write(&file, b"newer").unwrap();
+        let (id, operation) = interrupted(true);
+        assert_eq!(recover_root(root).unwrap().ambiguous, vec![id]);
+        assert_eq!(fs::read(&file).unwrap(), b"newer");
+        assert_eq!(fs::read(operation.join("old")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn folders_are_removed_only_when_empty_and_created_only_below_the_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_string_lossy().into_owned();
+        let create = |path: &str| create_folder(root.clone(), path.into());
+
+        assert!(create("folder").unwrap().created);
+        assert!(!create("folder").unwrap().created);
+        fs::write(temporary.path().join("folder/.hidden"), b"content").unwrap();
+        assert!(!remove(&root, "folder", None));
+        assert!(temporary.path().join("folder/.hidden").exists());
+
+        fs::write(temporary.path().join("file"), b"content").unwrap();
+        assert!(create("file").is_err());
+        assert!(create("missing/child").is_err());
+        assert!(!remove(&root, "file", None));
+        for path in [
+            "../escape",
+            "/escape",
+            "folder/../..",
+            RECOVERY_DIRECTORY,
+            ".VISTTA-SYNC-RECOVERY/a",
+        ] {
+            assert!(create(path).is_err(), "{path}");
+            assert!(!remove(&root, path, None), "{path}");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            fs::create_dir(outside.path().join("child")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), temporary.path().join("link")).unwrap();
+            assert!(create("link/new").is_err());
+            assert!(!remove(&root, "link/child", None));
+            assert!(!remove(&root, "link", None));
+            assert!(outside.path().join("child").exists());
+        }
+
+        fs::remove_file(temporary.path().join("folder/.hidden")).unwrap();
+        assert!(remove(&root, "folder", None));
+        assert!(!temporary.path().join("folder").exists());
+    }
+
     #[test]
     fn recovery_finishes_a_prepared_replacement() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1105,6 +1463,7 @@ mod tests {
             target: "file.txt".into(),
             created_at: Utc::now().timestamp_millis(),
             expected: None,
+            removal: false,
         };
         write_durable(
             &operation.join("manifest.json"),
@@ -1135,6 +1494,7 @@ mod tests {
             target: "deleted.txt".into(),
             created_at: Utc::now().timestamp_millis(),
             expected: None,
+            removal: false,
         };
         write_durable(
             &operation.join("manifest.json"),

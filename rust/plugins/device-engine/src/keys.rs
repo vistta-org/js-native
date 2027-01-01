@@ -156,6 +156,23 @@ mod keystore {
             .map_err(|error| error.to_string())
     }
 
+    pub struct NetworkTrust {
+        pub cleartext: bool,
+        pub certificates: Vec<Vec<u8>>,
+    }
+
+    /// What the app's network security configuration accepts for a host, which the webview also follows.
+    pub fn network_trust(host: &str) -> Result<NetworkTrust, String> {
+        #[derive(Deserialize)]
+        struct Trust {
+            cleartext: bool,
+            certificates: Vec<String>,
+        }
+        let trust: Trust = run("trust", serde_json::json!({ "host": host }))?;
+        let certificates = trust.certificates.iter().map(|text| super::unhex(text)).collect::<Result<_, _>>()?;
+        Ok(NetworkTrust { cleartext: trust.cleartext, certificates })
+    }
+
     pub fn available() -> bool {
         run::<Available>("available", serde_json::json!({})).map(|result| result.available).unwrap_or(false)
     }
@@ -189,7 +206,7 @@ pub fn keystore_available() -> bool {
 }
 
 #[cfg(target_os = "android")]
-pub use keystore::{available as keystore_available, set_handle as set_android_handle};
+pub use keystore::{available as keystore_available, network_trust, set_handle as set_android_handle};
 
 /// The macOS Keychain or the Linux Secret Service holds one random wrapping key for the app. Each partition key is
 /// sealed with XChaCha20-Poly1305: a 24-byte nonce, then the ciphertext and its tag, with `entropy` as the

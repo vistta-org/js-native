@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the abort_file_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-abort-file-write",
+          "markdownDescription": "Enables the abort_file_write command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the abort_file_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-abort-file-write",
+          "markdownDescription": "Denies the abort_file_write command without any pre-configured scope."
+        },
+        {
           "description": "Enables the apply_page command without any pre-configured scope.",
           "type": "string",
           "const": "allow-apply-page",
@@ -305,6 +317,30 @@
           "type": "string",
           "const": "deny-apply-page",
           "markdownDescription": "Denies the apply_page command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the begin_file_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-begin-file-write",
+          "markdownDescription": "Enables the begin_file_write command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the begin_file_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-begin-file-write",
+          "markdownDescription": "Denies the begin_file_write command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the cancel_transfer command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-transfer",
+          "markdownDescription": "Enables the cancel_transfer command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_transfer command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-transfer",
+          "markdownDescription": "Denies the cancel_transfer command without any pre-configured scope."
         },
         {
           "description": "Enables the close command without any pre-configured scope.",
@@ -319,6 +355,18 @@
           "markdownDescription": "Denies the close command without any pre-configured scope."
         },
         {
+          "description": "Enables the commit_file_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-commit-file-write",
+          "markdownDescription": "Enables the commit_file_write command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the commit_file_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-commit-file-write",
+          "markdownDescription": "Denies the commit_file_write command without any pre-configured scope."
+        },
+        {
           "description": "Enables the define_table command without any pre-configured scope.",
           "type": "string",
           "const": "allow-define-table",
@@ -331,6 +379,30 @@
           "markdownDescription": "Denies the define_table command without any pre-configured scope."
         },
         {
+          "description": "Enables the delete_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-files",
+          "markdownDescription": "Enables the delete_files command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-files",
+          "markdownDescription": "Denies the delete_files command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-file",
+          "markdownDescription": "Enables the download_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-file",
+          "markdownDescription": "Denies the download_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the drop_table command without any pre-configured scope.",
           "type": "string",
           "const": "allow-drop-table",
@@ -341,6 +413,54 @@
           "type": "string",
           "const": "deny-drop-table",
           "markdownDescription": "Denies the drop_table command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the enqueue command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-enqueue",
+          "markdownDescription": "Enables the enqueue command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the enqueue command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-enqueue",
+          "markdownDescription": "Denies the enqueue command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the file_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-file-path",
+          "markdownDescription": "Enables the file_path command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the file_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-file-path",
+          "markdownDescription": "Denies the file_path command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the journal command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-journal",
+          "markdownDescription": "Enables the journal command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the journal command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-journal",
+          "markdownDescription": "Denies the journal command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-files",
+          "markdownDescription": "Enables the list_files command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-files",
+          "markdownDescription": "Denies the list_files command without any pre-configured scope."
         },
         {
           "description": "Enables the offline_choices command without any pre-configured scope.",
@@ -367,6 +487,18 @@
           "markdownDescription": "Denies the open command without any pre-configured scope."
         },
         {
+          "description": "Enables the operations command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-operations",
+          "markdownDescription": "Enables the operations command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the operations command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-operations",
+          "markdownDescription": "Denies the operations command without any pre-configured scope."
+        },
+        {
           "description": "Enables the query command without any pre-configured scope.",
           "type": "string",
           "const": "allow-query",
@@ -379,6 +511,18 @@
           "markdownDescription": "Denies the query command without any pre-configured scope."
         },
         {
+          "description": "Enables the read_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-read-file",
+          "markdownDescription": "Enables the read_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the read_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-read-file",
+          "markdownDescription": "Denies the read_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the refresh command without any pre-configured scope.",
           "type": "string",
           "const": "allow-refresh",
@@ -389,6 +533,18 @@
           "type": "string",
           "const": "deny-refresh",
           "markdownDescription": "Denies the refresh command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resolve_operation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resolve-operation",
+          "markdownDescription": "Enables the resolve_operation command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resolve_operation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resolve-operation",
+          "markdownDescription": "Denies the resolve_operation command without any pre-configured scope."
         },
         {
           "description": "Enables the set_offline_choices command without any pre-configured scope.",
@@ -415,6 +571,18 @@
           "markdownDescription": "Denies the set_table_error command without any pre-configured scope."
         },
         {
+          "description": "Enables the settle_operation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-settle-operation",
+          "markdownDescription": "Enables the settle_operation command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the settle_operation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-settle-operation",
+          "markdownDescription": "Denies the settle_operation command without any pre-configured scope."
+        },
+        {
           "description": "Enables the status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-status",
@@ -437,6 +605,18 @@
           "type": "string",
           "const": "deny-sync-state",
           "markdownDescription": "Denies the sync_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the upload_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-upload-file",
+          "markdownDescription": "Enables the upload_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the upload_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-upload-file",
+          "markdownDescription": "Denies the upload_file command without any pre-configured scope."
         },
         {
           "description": "Enables the usage command without any pre-configured scope.",
@@ -475,10 +655,22 @@
           "markdownDescription": "Denies the wipe_account command without any pre-configured scope."
         },
         {
-          "description": "Allows the encrypted device database and its offline access gate.\n#### This default permission set includes:\n\n- `allow-status`\n- `allow-refresh`\n- `allow-open`\n- `allow-close`\n- `allow-wipe`\n- `allow-wipe-account`\n- `allow-query`\n- `allow-usage`\n- `allow-define-table`\n- `allow-drop-table`\n- `allow-sync-state`\n- `allow-set-table-error`\n- `allow-apply-page`\n- `allow-offline-choices`\n- `allow-set-offline-choices`",
+          "description": "Enables the write_file_chunk command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-write-file-chunk",
+          "markdownDescription": "Enables the write_file_chunk command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the write_file_chunk command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-write-file-chunk",
+          "markdownDescription": "Denies the write_file_chunk command without any pre-configured scope."
+        },
+        {
+          "description": "Allows the encrypted device database and its offline access gate.\n#### This default permission set includes:\n\n- `allow-status`\n- `allow-refresh`\n- `allow-open`\n- `allow-close`\n- `allow-wipe`\n- `allow-wipe-account`\n- `allow-query`\n- `allow-usage`\n- `allow-define-table`\n- `allow-drop-table`\n- `allow-sync-state`\n- `allow-set-table-error`\n- `allow-apply-page`\n- `allow-offline-choices`\n- `allow-set-offline-choices`\n- `allow-enqueue`\n- `allow-operations`\n- `allow-settle-operation`\n- `allow-resolve-operation`\n- `allow-begin-file-write`\n- `allow-write-file-chunk`\n- `allow-commit-file-write`\n- `allow-abort-file-write`\n- `allow-read-file`\n- `allow-list-files`\n- `allow-delete-files`\n- `allow-file-path`\n- `allow-journal`\n- `allow-download-file`\n- `allow-upload-file`\n- `allow-cancel-transfer`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows the encrypted device database and its offline access gate.\n#### This default permission set includes:\n\n- `allow-status`\n- `allow-refresh`\n- `allow-open`\n- `allow-close`\n- `allow-wipe`\n- `allow-wipe-account`\n- `allow-query`\n- `allow-usage`\n- `allow-define-table`\n- `allow-drop-table`\n- `allow-sync-state`\n- `allow-set-table-error`\n- `allow-apply-page`\n- `allow-offline-choices`\n- `allow-set-offline-choices`"
+          "markdownDescription": "Allows the encrypted device database and its offline access gate.\n#### This default permission set includes:\n\n- `allow-status`\n- `allow-refresh`\n- `allow-open`\n- `allow-close`\n- `allow-wipe`\n- `allow-wipe-account`\n- `allow-query`\n- `allow-usage`\n- `allow-define-table`\n- `allow-drop-table`\n- `allow-sync-state`\n- `allow-set-table-error`\n- `allow-apply-page`\n- `allow-offline-choices`\n- `allow-set-offline-choices`\n- `allow-enqueue`\n- `allow-operations`\n- `allow-settle-operation`\n- `allow-resolve-operation`\n- `allow-begin-file-write`\n- `allow-write-file-chunk`\n- `allow-commit-file-write`\n- `allow-abort-file-write`\n- `allow-read-file`\n- `allow-list-files`\n- `allow-delete-files`\n- `allow-file-path`\n- `allow-journal`\n- `allow-download-file`\n- `allow-upload-file`\n- `allow-cancel-transfer`"
         }
       ]
     }

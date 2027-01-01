@@ -24,6 +24,8 @@ pub fn init() -> TauriPlugin<Wry> {
         desktop::write_chunk,
         desktop::commit_write,
         desktop::abort_write,
+        desktop::remove_entry,
+        desktop::create_folder,
         desktop::recover_root,
     ]);
 

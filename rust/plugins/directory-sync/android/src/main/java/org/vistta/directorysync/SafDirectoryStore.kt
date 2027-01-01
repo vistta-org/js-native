@@ -29,6 +29,7 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
         const val MAX_PAGE_SIZE = 256
         const val MAX_CHUNK_SIZE = 1024 * 1024
         const val RECOVERY_DIRECTORY = ".vistta-sync-recovery"
+        private const val RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
     }
 
     private data class Document(
@@ -138,21 +139,10 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
             val document = resolve(root, relativePath)
             require(!document.isDirectory) { "File path is not a regular file" }
             val before = fingerprint(document)
-            val digest = MessageDigest.getInstance("SHA-256")
-            resolver.openInputStream(document.uri).use { input ->
-                requireNotNull(input) { "File could not be opened" }
-                val buffer = ByteArray(MAX_CHUNK_SIZE)
-                while (true) {
-                    checkCancelled(cancelled)
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    check(count > 0) { "File read made no progress" }
-                    digest.update(buffer, 0, count)
-                }
-            }
+            val sha256 = hashOf(document, cancelled)
             check(fingerprint(queryDocument(document.uri)).similar(before)) { "File changed while hashing" }
             JSONObject()
-                .put("sha256", digest.digest().joinToString("") { "%02x".format(it) })
+                .put("sha256", sha256)
                 .put("fingerprint", before.toJson())
         } finally {
             cancellations.remove(operationId)
@@ -310,16 +300,221 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
         return true
     }
 
+    /** Removes a file, given its fingerprint and hash, keeping a recoverable copy, or an empty folder. */
+    @Synchronized
+    fun removeEntry(root: String, relativePath: String, expected: SafFingerprint?, sha256: String?): JSONObject {
+        assertOutsideRecovery(relativePath)
+        require((expected == null) == (sha256 == null)) { "Removing a file requires its fingerprint and hash" }
+        if (expected != null && sha256 != null) {
+            removeFile(root, relativePath, expected, sha256)
+        } else {
+            removeFolder(root, relativePath)
+        }
+        return JSONObject().put("removed", true).put("backupRetained", expected != null)
+    }
+
+    @Synchronized
+    fun createFolder(root: String, relativePath: String): JSONObject {
+        assertOutsideRecovery(relativePath)
+        val (parent, name) = resolveParent(root, relativePath)
+        val matches = queryChildren(parent.uri).filter { it.name == name }
+        check(matches.size <= 1) { "Sync target is ambiguous" }
+        val existing = matches.singleOrNull()
+        if (existing != null) {
+            require(existing.isDirectory) { "Sync folder name is already used by another entry" }
+            return JSONObject().put("created", false)
+        }
+        require(parent.flags and DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE != 0) {
+            "Document provider cannot create folders in the target directory"
+        }
+        createExact(parent, DocumentsContract.Document.MIME_TYPE_DIR, name)
+        return JSONObject().put("created", true)
+    }
+
+    private fun removeFile(root: String, relativePath: String, expected: SafFingerprint, sha256: String) {
+        val target = resolveTarget(root, relativePath)
+        val document = target.existing ?: error("Sync target was removed")
+        require(document.flags and DocumentsContract.Document.FLAG_SUPPORTS_DELETE != 0) {
+            "Document provider cannot delete the file"
+        }
+        assertContent(document, expected, sha256)
+
+        val recovery = recoveryDirectory(root)
+        val id = UUID.randomUUID().toString()
+        val created = mutableListOf<Document>()
+        val retained = try {
+            val manifest = createExact(recovery, "application/json", "$id.json").also(created::add)
+            val manifestJson = JSONObject()
+                .put("id", id)
+                .put("target", relativePath)
+                .put("createdAt", System.currentTimeMillis())
+                .put("expected", expected.toJson())
+                .put("sha256", sha256)
+            writeDocument(manifest, manifestJson.toString().toByteArray())
+            val copy = createExact(recovery, "application/octet-stream", "$id.old").also(created::add)
+            copyDocument(document, copy)
+            check(hashOf(copy).equals(sha256, true)) { "The file could not be retained" }
+            assertContent(queryDocument(document.uri), expected, sha256)
+            deleteDocument(document)
+            copy
+        } catch (error: Throwable) {
+            // The copy goes only while the original is certainly still there.
+            runCatching {
+                if (queryChildren(target.parent.uri).any { it.name == target.name }) {
+                    created.asReversed().forEach(::deleteDocument)
+                }
+            }
+            throw error
+        }
+
+        try {
+            createExact(recovery, "application/octet-stream", "$id.committed")
+        } catch (error: Throwable) {
+            // A failed restore leaves an uncommitted removal, which recovery restores later.
+            runCatching {
+                if (restoreRemoved(target.parent, target.name, id, retained)) {
+                    created.forEach(::deleteDocument)
+                }
+            }
+            throw error
+        }
+    }
+
+    /** SAF deletes a folder together with its content, so the folder is hidden and checked again first. */
+    private fun removeFolder(root: String, relativePath: String) {
+        val (parent, name) = resolveParent(root, relativePath)
+        val folder = queryChildren(parent.uri).singleOrNull { it.name == name }
+            ?: error("Sync target is unavailable or ambiguous")
+        require(folder.isDirectory) { "Sync target is not a folder" }
+        require(
+            folder.flags and DocumentsContract.Document.FLAG_SUPPORTS_DELETE != 0 &&
+                folder.flags and DocumentsContract.Document.FLAG_SUPPORTS_RENAME != 0,
+        ) { "Document provider cannot delete the folder" }
+        check(queryChildren(folder.uri).isEmpty()) { "Folder is not empty" }
+
+        val recovery = recoveryDirectory(root)
+        val id = UUID.randomUUID().toString()
+        val manifest = createExact(recovery, "application/json", "$id.json")
+        val manifestJson = JSONObject()
+            .put("id", id)
+            .put("target", relativePath)
+            .put("createdAt", System.currentTimeMillis())
+            .put("folder", true)
+        writeDocument(manifest, manifestJson.toString().toByteArray())
+        val hidden = renameDocument(folder, internalName(id, "removed"))
+        try {
+            check(queryChildren(hidden.uri).isEmpty()) { "Folder is not empty" }
+            deleteDocument(hidden)
+        } catch (error: Throwable) {
+            runCatching {
+                renameDocument(hidden, name)
+                deleteDocument(manifest)
+            }
+            throw error
+        }
+        runCatching { deleteDocument(manifest) }
+    }
+
+    /** Writes the retained copy back, never over another entry. Returns false when the name is taken. */
+    private fun restoreRemoved(parent: Document, name: String, id: String, retained: Document): Boolean {
+        val children = queryChildren(parent.uri)
+        if (children.any { it.name == name }) return false
+        val stagingName = internalName(id, "new")
+        children.filter { it.name == stagingName }.forEach(::deleteDocument)
+        val staged = createExact(parent, "application/octet-stream", stagingName)
+        copyDocument(retained, staged)
+        check(hashOf(staged) == hashOf(retained)) { "The file could not be restored" }
+        renameDocument(staged, name)
+        return true
+    }
+
+    private fun recoverRemovals(
+        root: String,
+        repaired: JSONArray,
+        discarded: JSONArray,
+        ambiguous: JSONArray,
+    ) {
+        val rootDocument = queryDocument(treeDocumentUri(root))
+        val recovery = queryChildren(rootDocument.uri)
+            .singleOrNull { it.name == RECOVERY_DIRECTORY && it.isDirectory } ?: return
+        val byName = queryChildren(recovery.uri).associateBy { it.name }
+        for (manifestDocument in byName.values) {
+            if (!manifestDocument.name.matches(Regex("^[0-9a-fA-F-]{36}\\.json$"))) continue
+            val id = manifestDocument.name.removeSuffix(".json")
+            try {
+                val manifest = JSONObject(readDocument(manifestDocument).decodeToString())
+                check(manifest.getString("id") == id) { "Removal manifest does not match its name" }
+                val relativePath = manifest.getString("target")
+                val retained = byName["$id.old"]
+                val committed = byName["$id.committed"]
+                when {
+                    manifest.optBoolean("folder") -> {
+                        val (parent, name) = resolveParent(root, relativePath)
+                        val children = queryChildren(parent.uri)
+                        val hidden = children.singleOrNull { it.name == internalName(id, "removed") }
+                        when {
+                            hidden == null -> discarded.put(id)
+                            queryChildren(hidden.uri).isEmpty() -> {
+                                deleteDocument(hidden)
+                                repaired.put(id)
+                            }
+                            children.none { it.name == name } -> {
+                                renameDocument(hidden, name)
+                                repaired.put(id)
+                            }
+                            else -> {
+                                ambiguous.put(id)
+                                continue
+                            }
+                        }
+                        deleteDocument(manifestDocument)
+                    }
+                    committed != null -> {
+                        if (expired(manifest)) {
+                            // The marker goes last, so an interrupted cleanup never restores the file.
+                            listOfNotNull(retained, manifestDocument, committed).forEach(::deleteDocument)
+                            discarded.put(id)
+                        }
+                    }
+                    retained == null -> {
+                        deleteDocument(manifestDocument)
+                        discarded.put(id)
+                    }
+                    else -> {
+                        val target = resolveTarget(root, relativePath)
+                        if (target.existing == null &&
+                            restoreRemoved(target.parent, target.name, id, retained)
+                        ) {
+                            repaired.put(id)
+                        } else if (target.existing != null &&
+                            hashOf(target.existing).equals(manifest.getString("sha256"), true)
+                        ) {
+                            discarded.put(id)
+                        } else {
+                            ambiguous.put(id)
+                            continue
+                        }
+                        listOf(retained, manifestDocument).forEach(::deleteDocument)
+                    }
+                }
+            } catch (_: Throwable) {
+                ambiguous.put(id)
+            }
+        }
+    }
+
+    @Synchronized
     fun recoverRoot(root: String): JSONObject {
         val repaired = JSONArray()
         val discarded = JSONArray()
         val ambiguous = JSONArray()
+        recoverRemovals(root, repaired, discarded, ambiguous)
         val pending = ArrayDeque<Document>()
         pending.add(queryDocument(treeDocumentUri(root)))
         while (pending.isNotEmpty()) {
             val directory = pending.removeLast()
             val children = queryChildren(directory.uri)
-            children.filter { it.isDirectory }.forEach(pending::add)
+            children.filter { it.isDirectory && it.name != RECOVERY_DIRECTORY }.forEach(pending::add)
             val manifests = children.filter { it.name.matches(Regex("^\\.vistta-[0-9a-fA-F-]{36}\\.json$")) }
             for (manifestDocument in manifests) {
                 val manifest = try {
@@ -345,11 +540,12 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
 
                 when {
                     committed != null -> {
-                        if (target == null) {
-                            ambiguous.put(id)
-                        } else if (System.currentTimeMillis() - manifest.optLong("createdAt") >= 30L * 24 * 60 * 60 * 1000) {
+                        // A removed target must not keep its folder occupied past the retention window.
+                        if (expired(manifest)) {
                             listOfNotNull(backup, prepared, backupMarker, committed, manifestDocument).forEach(::deleteDocument)
                             repaired.put(id)
+                        } else if (target == null) {
+                            ambiguous.put(id)
                         }
                     }
                     backupMarker != null && target == null && staged != null -> {
@@ -431,7 +627,7 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
         return count to digest.digest()
     }
 
-    private fun resolveTarget(root: String, relativePath: String): Target {
+    private fun resolveParent(root: String, relativePath: String): Pair<Document, String> {
         val parts = validateRelativePath(relativePath)
         var parent = queryDocument(treeDocumentUri(root))
         for (part in parts.dropLast(1)) {
@@ -439,7 +635,11 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
             check(matches.size == 1) { "Sync target parent is unavailable or ambiguous" }
             parent = matches.single()
         }
-        val name = parts.last()
+        return parent to parts.last()
+    }
+
+    private fun resolveTarget(root: String, relativePath: String): Target {
+        val (parent, name) = resolveParent(root, relativePath)
         val matches = queryChildren(parent.uri).filter { it.name == name }
         check(matches.size <= 1) { "Sync target is ambiguous" }
         val existing = matches.singleOrNull()
@@ -496,6 +696,72 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
             input.readBytes()
         }
     }
+
+    private fun assertOutsideRecovery(relativePath: String) {
+        require(!validateRelativePath(relativePath).first().equals(RECOVERY_DIRECTORY, true)) {
+            "The recovery area cannot be changed"
+        }
+    }
+
+    private fun recoveryDirectory(root: String): Document {
+        val rootDocument = queryDocument(treeDocumentUri(root))
+        val existing = queryChildren(rootDocument.uri).filter { it.name == RECOVERY_DIRECTORY }
+        if (existing.isEmpty()) {
+            return createExact(rootDocument, DocumentsContract.Document.MIME_TYPE_DIR, RECOVERY_DIRECTORY)
+        }
+        check(existing.size == 1 && existing.single().isDirectory) { "The recovery area is unavailable" }
+        return existing.single()
+    }
+
+    /** Providers may pick another name for a new document, which would break its purpose. */
+    private fun createExact(parent: Document, mimeType: String, name: String): Document {
+        val document = createDocument(parent, mimeType, name)
+        if (document.name != name) {
+            deleteDocument(document)
+            error("Document provider could not create $name")
+        }
+        return document
+    }
+
+    private fun assertContent(document: Document, expected: SafFingerprint, sha256: String) {
+        check(
+            fingerprint(document).similar(expected) && hashOf(document).equals(sha256, true) &&
+                fingerprint(queryDocument(document.uri)).similar(expected),
+        ) { "Sync target changed" }
+    }
+
+    private fun hashOf(document: Document, cancelled: AtomicBoolean = AtomicBoolean(false)): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        resolver.openInputStream(document.uri).use { input ->
+            requireNotNull(input) { "File could not be opened" }
+            val buffer = ByteArray(MAX_CHUNK_SIZE)
+            while (true) {
+                checkCancelled(cancelled)
+                val count = input.read(buffer)
+                if (count < 0) break
+                check(count > 0) { "File read made no progress" }
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun copyDocument(source: Document, destination: Document) {
+        resolver.openInputStream(source.uri).use { input ->
+            requireNotNull(input) { "Document could not be opened for reading" }
+            resolver.openFileDescriptor(destination.uri, "wt").use { descriptor ->
+                requireNotNull(descriptor) { "Document could not be opened for writing" }
+                FileOutputStream(descriptor.fileDescriptor).use { output ->
+                    input.copyTo(output, MAX_CHUNK_SIZE)
+                    output.flush()
+                    output.fd.sync()
+                }
+            }
+        }
+    }
+
+    private fun expired(manifest: JSONObject) =
+        System.currentTimeMillis() - manifest.optLong("createdAt") >= RETENTION_MILLIS
 
     private fun internalName(id: String, suffix: String) = ".vistta-$id.$suffix"
 
@@ -622,7 +888,7 @@ internal class SafDirectoryStore(private val resolver: ContentResolver, private 
     }
 
     private fun isInternalName(name: String) =
-        name.matches(Regex("^\\.vistta-[0-9a-fA-F-]{36}\\.(new|old|json|prepared|backup|committed)$"))
+        name.matches(Regex("^\\.vistta-[0-9a-fA-F-]{36}\\.(new|old|json|prepared|backup|committed|removed)$"))
 
     private fun checkCancelled(cancelled: AtomicBoolean) {
         check(!cancelled.get()) { "Operation was cancelled" }

@@ -355,6 +355,18 @@
           "markdownDescription": "Denies the commit_write command without any pre-configured scope."
         },
         {
+          "description": "Enables the create_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-folder",
+          "markdownDescription": "Enables the create_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-folder",
+          "markdownDescription": "Denies the create_folder command without any pre-configured scope."
+        },
+        {
           "description": "Enables the end_lease command without any pre-configured scope.",
           "type": "string",
           "const": "allow-end-lease",
@@ -427,6 +439,18 @@
           "markdownDescription": "Denies the recover_root command without any pre-configured scope."
         },
         {
+          "description": "Enables the remove_entry command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-entry",
+          "markdownDescription": "Enables the remove_entry command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_entry command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-entry",
+          "markdownDescription": "Denies the remove_entry command without any pre-configured scope."
+        },
+        {
           "description": "Enables the select_root command without any pre-configured scope.",
           "type": "string",
           "const": "allow-select-root",
@@ -463,10 +487,10 @@
           "markdownDescription": "Denies the write_chunk command without any pre-configured scope."
         },
         {
-          "description": "Allows scoped directory synchronization with recovery.\n#### This default permission set includes:\n\n- `allow-select-root`\n- `allow-probe-root`\n- `allow-start-scan`\n- `allow-next-scan-page`\n- `allow-cancel-operation`\n- `allow-begin-lease`\n- `allow-end-lease`\n- `allow-hash-file`\n- `allow-read-file-chunk`\n- `allow-begin-write`\n- `allow-write-chunk`\n- `allow-commit-write`\n- `allow-abort-write`\n- `allow-recover-root`",
+          "description": "Allows scoped directory synchronization with recovery.\n#### This default permission set includes:\n\n- `allow-select-root`\n- `allow-probe-root`\n- `allow-start-scan`\n- `allow-next-scan-page`\n- `allow-cancel-operation`\n- `allow-begin-lease`\n- `allow-end-lease`\n- `allow-hash-file`\n- `allow-read-file-chunk`\n- `allow-begin-write`\n- `allow-write-chunk`\n- `allow-commit-write`\n- `allow-abort-write`\n- `allow-remove-entry`\n- `allow-create-folder`\n- `allow-recover-root`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows scoped directory synchronization with recovery.\n#### This default permission set includes:\n\n- `allow-select-root`\n- `allow-probe-root`\n- `allow-start-scan`\n- `allow-next-scan-page`\n- `allow-cancel-operation`\n- `allow-begin-lease`\n- `allow-end-lease`\n- `allow-hash-file`\n- `allow-read-file-chunk`\n- `allow-begin-write`\n- `allow-write-chunk`\n- `allow-commit-write`\n- `allow-abort-write`\n- `allow-recover-root`"
+          "markdownDescription": "Allows scoped directory synchronization with recovery.\n#### This default permission set includes:\n\n- `allow-select-root`\n- `allow-probe-root`\n- `allow-start-scan`\n- `allow-next-scan-page`\n- `allow-cancel-operation`\n- `allow-begin-lease`\n- `allow-end-lease`\n- `allow-hash-file`\n- `allow-read-file-chunk`\n- `allow-begin-write`\n- `allow-write-chunk`\n- `allow-commit-write`\n- `allow-abort-write`\n- `allow-remove-entry`\n- `allow-create-folder`\n- `allow-recover-root`"
         }
       ]
     }

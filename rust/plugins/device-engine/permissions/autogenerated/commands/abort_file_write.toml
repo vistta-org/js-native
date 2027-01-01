@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-abort-file-write"
+description = "Enables the abort_file_write command without any pre-configured scope."
+commands.allow = ["abort_file_write"]
+
+[[permission]]
+identifier = "deny-abort-file-write"
+description = "Denies the abort_file_write command without any pre-configured scope."
+commands.deny = ["abort_file_write"]

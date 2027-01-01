@@ -2,19 +2,61 @@
 
 use crate::{
     engine::{sqlite_error, EngineError},
+    queue,
     sqlite::Connection,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-/// The tables of schema version 2.
-pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS _sync (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+/// The internal tables of schema version 4.
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS _sync (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS _tables (type TEXT PRIMARY KEY, version TEXT NOT NULL, definition TEXT NOT NULL,
-  cursor_seq INTEGER, cursor_entity INTEGER, full INTEGER NOT NULL, error TEXT);";
+  cursor_seq INTEGER, cursor_entity INTEGER, full INTEGER NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS _queue (seq INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE,
+  operation TEXT NOT NULL, effects TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, outcome TEXT);
+CREATE TABLE IF NOT EXISTS _ids (temporary INTEGER PRIMARY KEY, type TEXT NOT NULL, id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS _files (file TEXT NOT NULL, version TEXT NOT NULL, profile TEXT NOT NULL,
+  complete INTEGER NOT NULL, name TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, sha256 TEXT NOT NULL, content_type TEXT,
+  PRIMARY KEY (file, version, profile, complete));
+CREATE TABLE IF NOT EXISTS _journal (rule TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+  PRIMARY KEY (rule, kind, key)) WITHOUT ROWID;";
 
-const SYSTEM_COLUMNS: [&str; 8] = ["user", "created", "updated", "revision", "shared", "can_write", "can_share", "can_delete"];
-const RESERVED_FIELDS: [&str; 9] = ["id", "user", "created", "updated", "revision", "shared", "canWrite", "canShare", "canDelete"];
+/// Creates the internal tables and gives the tables of an older partition their local versions and new view.
+/// The stored rows stay. A table with per-user values also loses its cursor, so that the next full pull fills
+/// `personalRevision`; the rows stay readable until it starts.
+pub fn upgrade(database: &Connection, previous: i64, version: i64) -> Result<(), EngineError> {
+    transaction(database, || {
+        execute(database, SCHEMA)?;
+        // Version 3 tables are current, and recreating their local versions would drop queued rows.
+        let tables = if previous < 3 { run(database, "SELECT type, definition FROM _tables", &[])? } else { Vec::new() };
+        for row in tables {
+            let kind = row[0].as_str().unwrap_or_default();
+            let definition = parse_definition(&row[1])?;
+            let columns = columns_of(&definition)?;
+            let present = run(
+                database,
+                "SELECT 1 FROM pragma_table_info(?) WHERE name = 'personal_revision'",
+                &[Value::from(format!("_t_{kind}"))],
+            )?;
+            if present.is_empty() {
+                execute(database, &format!("ALTER TABLE {} ADD COLUMN personal_revision INTEGER;", data_table(kind)))?;
+                let personal = |field: &FieldDefinition| field.options.get("shareCustomValues") == Some(&Value::Bool(true));
+                if definition.fields.values().any(personal) {
+                    run(database, "UPDATE _tables SET cursor_seq = NULL, cursor_entity = NULL WHERE type = ?", &[row[0].clone()])?;
+                }
+            }
+            create_overlay(database, kind, &columns)?;
+            create_view(database, kind, &columns)?;
+        }
+        execute(database, &format!("PRAGMA user_version = {version};"))
+    })
+}
+
+const SYSTEM_COLUMNS: [&str; 9] =
+    ["user", "created", "updated", "revision", "shared", "can_write", "can_share", "can_delete", "personal_revision"];
+const RESERVED_FIELDS: [&str; 10] =
+    ["id", "user", "created", "updated", "revision", "shared", "canWrite", "canShare", "canDelete", "personalRevision"];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -84,9 +126,9 @@ pub struct Page {
     pub more: bool,
 }
 
-struct Column {
-    name: String,
-    kind: String,
+pub(crate) struct Column {
+    pub(crate) name: String,
+    pub(crate) kind: String,
     sql: &'static str,
 }
 
@@ -119,6 +161,7 @@ pub fn define_table(database: &Connection, definition: &TableDefinition) -> Resu
                     &format!("ALTER TABLE {} ADD COLUMN {} {};", data_table(&definition.kind), field_column(&column.name), column.sql),
                 )?;
             }
+            create_overlay(database, &definition.kind, &columns)?;
             create_view(database, &definition.kind, &columns)?;
             TableChange::Added
         } else {
@@ -134,6 +177,9 @@ pub fn define_table(database: &Connection, definition: &TableDefinition) -> Resu
             "UPDATE _tables SET version = ?, definition = ?, error = CASE WHEN ? THEN NULL ELSE error END WHERE type = ?",
             &[Value::from(definition.version.as_str()), Value::from(text.as_str()), Value::Bool(version_changed), kind.clone()],
         )?;
+        if matches!(change, TableChange::Added | TableChange::Rebuilt) {
+            queue::restore_local_rows(database, &definition.kind)?;
+        }
         Ok(change)
     })
 }
@@ -141,8 +187,19 @@ pub fn define_table(database: &Connection, definition: &TableDefinition) -> Resu
 pub fn drop_table(database: &Connection, kind: &str) -> Result<bool, EngineError> {
     check_name("table", kind)?;
     transaction(database, || {
+        if queue::uses_table(database, kind)? {
+            return Err(EngineError::new("queued-operations", format!("The table {kind} has queued operations")));
+        }
         let existed = !run(database, "DELETE FROM _tables WHERE type = ? RETURNING type", &[Value::from(kind)])?.is_empty();
-        execute(database, &format!("DROP VIEW IF EXISTS {}; DROP TABLE IF EXISTS {};", quote(kind), data_table(kind)))?;
+        execute(
+            database,
+            &format!(
+                "DROP VIEW IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
+                quote(kind),
+                data_table(kind),
+                overlay_table(kind)
+            ),
+        )?;
         Ok(existed)
     })
 }
@@ -212,39 +269,14 @@ pub fn apply_page(database: &Connection, page: &Page) -> Result<TableState, Engi
             return Err(EngineError::new("stale-cursor", "The page does not continue from the stored cursor"));
         }
 
-        let definition = parse_definition(&row[1])?;
-        let columns = columns_of(&definition)?;
-        let names: Vec<String> = SYSTEM_COLUMNS
-            .iter()
-            .map(|name| name.to_string())
-            .chain(columns.iter().map(|column| field_column(&column.name)))
-            .collect();
-        let upsert = format!(
-            "INSERT INTO {table} (id, {list}, _seq, _removed, _mark) VALUES (?{holes}, ?, 0, 1) ON CONFLICT(id) DO UPDATE SET {set}, \
-             _seq = excluded._seq, _removed = 0, _mark = 1 WHERE excluded._seq >= {table}._seq",
-            list = names.join(", "),
-            holes = ", ?".repeat(names.len()),
-            set = names.iter().map(|name| format!("{name} = excluded.{name}")).collect::<Vec<_>>().join(", "),
-        );
-        let remove = format!(
-            "INSERT INTO {table} (id, _seq, _removed, _mark) VALUES (?, ?, 1, 1) ON CONFLICT(id) DO UPDATE SET {set}, \
-             _seq = excluded._seq, _removed = 1, _mark = 1 WHERE excluded._seq >= {table}._seq",
-            set = names.iter().map(|name| format!("{name} = NULL")).collect::<Vec<_>>().join(", "),
-        );
+        let columns = columns_of(&parse_definition(&row[1])?)?;
         let mark = format!("UPDATE {table} SET _mark = 1 WHERE id = ?");
         for change in &page.changes {
-            if change.seq < 0 {
-                return Err(invalid(format!("Change {} has a negative sequence", change.id)));
-            }
             // A row with a higher sequence stays, but the full pull has still seen it.
             if page.full {
                 run(database, &mark, &[Value::from(change.id)])?;
             }
-            match (&change.record, change.removed) {
-                (None, true) => run(database, &remove, &[Value::from(change.id), Value::from(change.seq)])?,
-                (Some(record), false) => run(database, &upsert, &record_params(change, record, &columns)?)?,
-                _ => return Err(invalid(format!("Change {} needs either a record or removed: true", change.id))),
-            };
+            store_change(database, &page.kind, &columns, change)?;
         }
         if page.full && !page.more {
             execute(database, &format!("DELETE FROM {table} WHERE _mark = 0;"))?;
@@ -264,6 +296,83 @@ pub fn apply_page(database: &Connection, page: &Page) -> Result<TableState, Engi
     })
 }
 
+/// Writes a server change to the server copy of a row. A row with a higher sequence stays.
+pub(crate) fn store_change(database: &Connection, kind: &str, columns: &[Column], change: &Change) -> Result<(), EngineError> {
+    if change.seq < 0 {
+        return Err(invalid(format!("Change {} has a negative sequence", change.id)));
+    }
+    let table = data_table(kind);
+    let names = column_names(columns);
+    match (&change.record, change.removed) {
+        (None, true) => {
+            let set = names.iter().map(|name| format!("{name} = NULL")).collect::<Vec<_>>().join(", ");
+            run(
+                database,
+                &format!(
+                    "INSERT INTO {table} (id, _seq, _removed, _mark) VALUES (?, ?, 1, 1) ON CONFLICT(id) DO UPDATE SET {set}, \
+                     _seq = excluded._seq, _removed = 1, _mark = 1 WHERE excluded._seq >= {table}._seq"
+                ),
+                &[Value::from(change.id), Value::from(change.seq)],
+            )?;
+        }
+        (Some(record), false) => {
+            let mut params = record_params(change.id, record, columns, false)?;
+            params.push(Value::from(change.seq));
+            let set = names.iter().map(|name| format!("{name} = excluded.{name}")).collect::<Vec<_>>().join(", ");
+            run(
+                database,
+                &format!(
+                    "INSERT INTO {table} (id, {list}, _seq, _removed, _mark) VALUES (?{holes}, ?, 0, 1) \
+                     ON CONFLICT(id) DO UPDATE SET {set}, _seq = excluded._seq, _removed = 0, _mark = 1 \
+                     WHERE excluded._seq >= {table}._seq",
+                    list = names.join(", "),
+                    holes = ", ?".repeat(names.len()),
+                ),
+                &params,
+            )?;
+        }
+        _ => return Err(invalid(format!("Change {} needs either a record or removed: true", change.id))),
+    }
+    Ok(())
+}
+
+/// Writes the local version of a row. `None` hides the row. `lenient` stores null for values that no longer
+/// fit the definition, so that a rebuild cannot fail on a queued operation.
+pub(crate) fn store_local_row(
+    database: &Connection,
+    kind: &str,
+    columns: &[Column],
+    id: i64,
+    record: Option<&Map<String, Value>>,
+    lenient: bool,
+) -> Result<(), EngineError> {
+    let table = overlay_table(kind);
+    match record {
+        None => run(database, &format!("INSERT OR REPLACE INTO {table} (id, _removed) VALUES (?, 1)"), &[Value::from(id)])?,
+        Some(record) => {
+            let names = column_names(columns);
+            run(
+                database,
+                &format!(
+                    "INSERT OR REPLACE INTO {table} (id, {}, _removed) VALUES (?{}, 0)",
+                    names.join(", "),
+                    ", ?".repeat(names.len())
+                ),
+                &record_params(id, record, columns, lenient)?,
+            )?
+        }
+    };
+    Ok(())
+}
+
+fn column_names(columns: &[Column]) -> Vec<String> {
+    SYSTEM_COLUMNS
+        .iter()
+        .map(|name| name.to_string())
+        .chain(columns.iter().map(|column| field_column(&column.name)))
+        .collect()
+}
+
 /// Sequences from two epochs cannot be compared, so every table starts a full pull.
 fn reset_epoch(database: &Connection) -> Result<(), EngineError> {
     for row in run(database, "SELECT type FROM _tables", &[])? {
@@ -280,24 +389,46 @@ fn create_table(database: &Connection, kind: &str, columns: &[Column]) -> Result
         database,
         &format!(
             "CREATE TABLE {} (id INTEGER PRIMARY KEY, user INTEGER, created TEXT, updated TEXT, revision INTEGER, \
-             shared INTEGER, can_write INTEGER, can_share INTEGER, can_delete INTEGER{fields}, \
+             shared INTEGER, can_write INTEGER, can_share INTEGER, can_delete INTEGER, personal_revision INTEGER{fields}, \
              _seq INTEGER NOT NULL, _removed INTEGER NOT NULL DEFAULT 0, _mark INTEGER NOT NULL DEFAULT 0);",
             data_table(kind)
         ),
     )?;
+    create_overlay(database, kind, columns)?;
     create_view(database, kind, columns)
 }
 
-/// Reads use the view: logical names, the read API rights, and no tombstones.
-fn create_view(database: &Connection, kind: &str, columns: &[Column]) -> Result<(), EngineError> {
-    let fields: String = columns.iter().map(|column| format!(", {} AS {}", field_column(&column.name), quote(&column.name))).collect();
+/// The local versions of rows with queued operations. Always empty after this call.
+fn create_overlay(database: &Connection, kind: &str, columns: &[Column]) -> Result<(), EngineError> {
+    let fields: String = columns.iter().map(|column| format!(", {} {}", field_column(&column.name), column.sql)).collect();
     execute(
         database,
         &format!(
-            "DROP VIEW IF EXISTS {view}; CREATE VIEW {view} AS SELECT id, user, created, updated, revision{fields}, shared, \
-             can_write AS \"canWrite\", can_share AS \"canShare\", can_delete AS \"canDelete\" FROM {table} WHERE _removed = 0;",
+            "DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (id INTEGER PRIMARY KEY, user INTEGER, created TEXT, \
+             updated TEXT, revision INTEGER, shared INTEGER, can_write INTEGER, can_share INTEGER, can_delete INTEGER, \
+             personal_revision INTEGER{fields}, _removed INTEGER NOT NULL DEFAULT 0);",
+            table = overlay_table(kind)
+        ),
+    )
+}
+
+/// Reads use the view: logical names, the read API rights, and no tombstones. A local version replaces the
+/// server copy and has `_pending` 1; no field name can start with `_`.
+fn create_view(database: &Connection, kind: &str, columns: &[Column]) -> Result<(), EngineError> {
+    let fields: String = columns.iter().map(|column| format!(", {} AS {}", field_column(&column.name), quote(&column.name))).collect();
+    let select = format!(
+        "SELECT id, user, created, updated, revision{fields}, shared, can_write AS \"canWrite\", \
+         can_share AS \"canShare\", can_delete AS \"canDelete\", personal_revision AS \"personalRevision\""
+    );
+    execute(
+        database,
+        &format!(
+            "DROP VIEW IF EXISTS {view}; CREATE VIEW {view} AS \
+             {select}, 0 AS _pending FROM {table} WHERE _removed = 0 AND id NOT IN (SELECT id FROM {overlay}) \
+             UNION ALL {select}, 1 AS _pending FROM {overlay} WHERE _removed = 0;",
             view = quote(kind),
             table = data_table(kind),
+            overlay = overlay_table(kind),
         ),
     )
 }
@@ -321,7 +452,7 @@ fn columns(definition: &TableDefinition) -> Result<Vec<Column>, EngineError> {
 }
 
 /// The stored fields: `offline.fields`, or every field that is not server-only.
-fn columns_of(definition: &TableDefinition) -> Result<Vec<Column>, EngineError> {
+pub(crate) fn columns_of(definition: &TableDefinition) -> Result<Vec<Column>, EngineError> {
     let mut names: Vec<&str> = match definition.offline.get("fields") {
         None | Some(Value::Null) => definition
             .fields
@@ -361,11 +492,12 @@ fn column_type(kind: &str) -> Option<&'static str> {
     })
 }
 
-fn record_params(change: &Change, record: &Map<String, Value>, columns: &[Column]) -> Result<Vec<Value>, EngineError> {
-    if record.get("id").is_some_and(|id| id.as_i64() != Some(change.id)) {
-        return Err(invalid(format!("Change {} has a record with another id", change.id)));
+/// The `id`, system, and field values of a record, in column order.
+fn record_params(id: i64, record: &Map<String, Value>, columns: &[Column], lenient: bool) -> Result<Vec<Value>, EngineError> {
+    if record.get("id").is_some_and(|value| value.as_i64() != Some(id)) {
+        return Err(invalid(format!("Change {id} has a record with another id")));
     }
-    let wrong = |name: &str| invalid(format!("Invalid value for {name} in record {}", change.id));
+    let wrong = |name: &str| invalid(format!("Invalid value for {name} in record {id}"));
     let integer = |name: &str| match record.get(name) {
         None | Some(Value::Null) => Ok(Value::Null),
         Some(value) if value.is_i64() => Ok(value.clone()),
@@ -381,16 +513,18 @@ fn record_params(change: &Change, record: &Map<String, Value>, columns: &[Column
         Some(Value::Bool(flag)) => Ok(Value::from(*flag as i64)),
         _ => Err(wrong(name)),
     };
+    let keep = |value: Result<Value, EngineError>| if lenient { Ok(value.unwrap_or(Value::Null)) } else { value };
     let mut params = vec![
-        Value::from(change.id),
-        integer("user")?,
-        text("created")?,
-        text("updated")?,
-        integer("revision")?,
-        flag("shared")?,
-        flag("canWrite")?,
-        flag("canShare")?,
-        flag("canDelete")?,
+        Value::from(id),
+        keep(integer("user"))?,
+        keep(text("created"))?,
+        keep(text("updated"))?,
+        keep(integer("revision"))?,
+        keep(flag("shared"))?,
+        keep(flag("canWrite"))?,
+        keep(flag("canShare"))?,
+        keep(flag("canDelete"))?,
+        keep(integer("personalRevision"))?,
     ];
     for column in columns {
         let value = record.get(&column.name).unwrap_or(&Value::Null);
@@ -402,13 +536,12 @@ fn record_params(change: &Change, record: &Map<String, Value>, columns: &[Column
             ("object" | "refs", _) => Some(Value::from(value.to_string())),
             _ => None,
         };
-        params.push(stored.ok_or_else(|| wrong(&column.name))?);
+        params.push(keep(stored.ok_or_else(|| wrong(&column.name)))?);
     }
-    params.push(Value::from(change.seq));
     Ok(params)
 }
 
-fn table_state(row: &[Value]) -> TableState {
+pub(crate) fn table_state(row: &[Value]) -> TableState {
     TableState {
         version: row[0].as_str().unwrap_or_default().to_string(),
         cursor: row[1].as_i64().zip(row[2].as_i64()).map(|(seq, entity)| [seq, entity]),
@@ -417,17 +550,17 @@ fn table_state(row: &[Value]) -> TableState {
     }
 }
 
-fn stored_epoch(database: &Connection) -> Result<Option<String>, EngineError> {
+pub(crate) fn stored_epoch(database: &Connection) -> Result<Option<String>, EngineError> {
     Ok(run(database, "SELECT value FROM _sync WHERE key = 'epoch'", &[])?
         .first()
         .and_then(|row| row[0].as_str().map(str::to_string)))
 }
 
-fn parse_definition(value: &Value) -> Result<TableDefinition, EngineError> {
+pub(crate) fn parse_definition(value: &Value) -> Result<TableDefinition, EngineError> {
     serde_json::from_str(value.as_str().unwrap_or_default()).map_err(|error| EngineError::new("sqlite", error.to_string()))
 }
 
-fn transaction<T>(database: &Connection, action: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
+pub(crate) fn transaction<T>(database: &Connection, action: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
     execute(database, "BEGIN IMMEDIATE;")?;
     let result = action().and_then(|value| execute(database, "COMMIT;").map(|_| value));
     if result.is_err() {
@@ -436,11 +569,11 @@ fn transaction<T>(database: &Connection, action: impl FnOnce() -> Result<T, Engi
     result
 }
 
-fn run(database: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, EngineError> {
+pub(crate) fn run(database: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, EngineError> {
     database.select(sql, params).map(|rows| rows.rows).map_err(sqlite_error)
 }
 
-fn execute(database: &Connection, sql: &str) -> Result<(), EngineError> {
+pub(crate) fn execute(database: &Connection, sql: &str) -> Result<(), EngineError> {
     database.execute_batch(sql).map_err(sqlite_error)
 }
 
@@ -466,14 +599,22 @@ fn data_table(kind: &str) -> String {
     quote(&format!("_t_{kind}"))
 }
 
+fn overlay_table(kind: &str) -> String {
+    quote(&format!("_l_{kind}"))
+}
+
+pub(crate) fn overlay_delete(database: &Connection, kind: &str, id: i64) -> Result<(), EngineError> {
+    run(database, &format!("DELETE FROM {} WHERE id = ?", overlay_table(kind)), &[Value::from(id)]).map(|_| ())
+}
+
 fn field_column(field: &str) -> String {
     quote(&format!("f_{field}"))
 }
 
-fn invalid(message: impl Into<String>) -> EngineError {
+pub(crate) fn invalid(message: impl Into<String>) -> EngineError {
     EngineError::new("invalid-argument", message)
 }
 
-fn missing_table(kind: &str) -> EngineError {
+pub(crate) fn missing_table(kind: &str) -> EngineError {
     EngineError::new("missing-table", format!("The table {kind} is not defined"))
 }

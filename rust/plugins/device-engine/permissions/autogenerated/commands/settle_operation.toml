@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-settle-operation"
+description = "Enables the settle_operation command without any pre-configured scope."
+commands.allow = ["settle_operation"]
+
+[[permission]]
+identifier = "deny-settle-operation"
+description = "Denies the settle_operation command without any pre-configured scope."
+commands.deny = ["settle_operation"]

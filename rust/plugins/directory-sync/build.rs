@@ -12,6 +12,8 @@ const COMMANDS: &[&str] = &[
     "write_chunk",
     "commit_write",
     "abort_write",
+    "remove_entry",
+    "create_folder",
     "recover_root",
 ];
 

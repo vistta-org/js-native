@@ -17,6 +17,8 @@ Allows scoped directory synchronization with recovery.
 - `allow-write-chunk`
 - `allow-commit-write`
 - `allow-abort-write`
+- `allow-remove-entry`
+- `allow-create-folder`
 - `allow-recover-root`
 
 ## Permission Table
@@ -154,6 +156,32 @@ Enables the commit_write command without any pre-configured scope.
 <td>
 
 Denies the commit_write command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`directory-sync:allow-create-folder`
+
+</td>
+<td>
+
+Enables the create_folder command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`directory-sync:deny-create-folder`
+
+</td>
+<td>
+
+Denies the create_folder command without any pre-configured scope.
 
 </td>
 </tr>
@@ -310,6 +338,32 @@ Enables the recover_root command without any pre-configured scope.
 <td>
 
 Denies the recover_root command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`directory-sync:allow-remove-entry`
+
+</td>
+<td>
+
+Enables the remove_entry command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`directory-sync:deny-remove-entry`
+
+</td>
+<td>
+
+Denies the remove_entry command without any pre-configured scope.
 
 </td>
 </tr>

@@ -1,7 +1,10 @@
 use crate::{
+    files::{self, CHUNK_DIRECTORY},
     keys::{self, Key},
+    queue::{self, Enqueue, Entry, Outcome, Resolved, Settled},
     sqlite::{Connection, SqliteError, SQLITE_AUTH, SQLITE_NOTADB},
     sync::{self, Page, SyncState, TableChange, TableDefinition, TableState},
+    transfer::{check_cancel, Transfers},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,7 +14,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{atomic::AtomicBool, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -24,8 +27,7 @@ const ACCOUNT_FILE: &str = "account";
 const GATE_FILE: &str = "gate.json";
 const CHOICES_FILE: &str = "offline.json";
 const DATABASE_FILE: &str = "data.db";
-const CHUNK_DIRECTORY: &str = "chunks";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Serialize)]
 pub struct EngineError {
@@ -39,12 +41,15 @@ impl EngineError {
     }
 }
 
-fn io_error(error: std::io::Error) -> EngineError {
-    EngineError::new("io", error.to_string())
+pub(crate) fn io_error(error: std::io::Error) -> EngineError {
+    let code = if error.kind() == std::io::ErrorKind::StorageFull { "disk-full" } else { "io" };
+    EngineError::new(code, error.to_string())
 }
 
 pub(crate) fn sqlite_error(error: SqliteError) -> EngineError {
-    EngineError::new("sqlite", error.message)
+    // SQLITE_FULL
+    let code = if error.code & 0xff == 13 { "disk-full" } else { "sqlite" };
+    EngineError::new(code, error.message)
 }
 
 /// One server origin, account, and device. Each partition has its own key and database.
@@ -99,6 +104,10 @@ pub struct QueryResult {
 pub struct Usage {
     pub database: u64,
     pub files: u64,
+    /// The part of `files` in original copies.
+    pub original: u64,
+    /// The part of `files` in reduced copies.
+    pub reduced: u64,
     pub tables: Option<BTreeMap<String, u64>>,
 }
 
@@ -119,16 +128,17 @@ struct Gate {
     refreshed: i64,
 }
 
-struct OpenPartition {
-    database: Connection,
-    chunk_key: Key,
+pub(crate) struct OpenPartition {
+    pub(crate) database: Connection,
+    pub(crate) chunk_key: Key,
 }
 
-type Partitions = HashMap<String, OpenPartition>;
+pub(crate) type Partitions = HashMap<String, OpenPartition>;
 
 pub struct Engine {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     partitions: Mutex<Partitions>,
+    pub(crate) transfers: Transfers,
 }
 
 pub fn now() -> i64 {
@@ -140,7 +150,7 @@ pub fn now() -> i64 {
 
 impl Engine {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, partitions: Mutex::new(HashMap::new()) }
+        Self { root, partitions: Mutex::new(HashMap::new()), transfers: Transfers::default() }
     }
 
     pub fn status(&self, partition: &Partition, now: i64) -> Result<Status, EngineError> {
@@ -184,13 +194,17 @@ impl Engine {
     }
 
     pub fn close(&self, partition: &Partition) -> Result<bool, EngineError> {
-        Ok(self.lock()?.remove(&partition.id()?).is_some())
+        let mut partitions = self.lock()?;
+        let id = partition.id()?;
+        self.transfers.cancel_partition(&id);
+        Ok(partitions.remove(&id).is_some())
     }
 
     /// Deletes the wrapped key first, then the data. Data left after a failure cannot be decrypted.
     pub fn wipe(&self, partition: &Partition) -> Result<Wipe, EngineError> {
         let mut partitions = self.lock()?;
         let id = partition.id()?;
+        self.transfers.cancel_partition(&id);
         partitions.remove(&id);
         let directory = self.root.join(&id);
         let existed = directory.exists();
@@ -214,6 +228,7 @@ impl Engine {
                 continue;
             }
             if let Some(id) = directory.file_name().and_then(|name| name.to_str()) {
+                self.transfers.cancel_partition(id);
                 partitions.remove(id);
             }
             result.complete &= remove_partition(&directory)?;
@@ -260,6 +275,46 @@ impl Engine {
         self.with_open(&mut partitions, partition, now, |open| sync::apply_page(&open.database, page))
     }
 
+    /// Stores the operation and applies its local effects in one transaction.
+    pub fn enqueue(&self, partition: &Partition, request: &Enqueue, now: i64) -> Result<Entry, EngineError> {
+        let mut partitions = self.lock()?;
+        self.with_open(&mut partitions, partition, now, |open| queue::enqueue(&open.database, request))
+    }
+
+    pub fn operations(
+        &self,
+        partition: &Partition,
+        state: Option<&str>,
+        limit: Option<usize>,
+        now: i64,
+    ) -> Result<Vec<Entry>, EngineError> {
+        let mut partitions = self.lock()?;
+        self.with_open(&mut partitions, partition, now, |open| queue::operations(&open.database, state, limit))
+    }
+
+    pub fn settle_operation(
+        &self,
+        partition: &Partition,
+        operation_id: &str,
+        outcome: &Outcome,
+        now: i64,
+    ) -> Result<Settled, EngineError> {
+        let mut partitions = self.lock()?;
+        self.with_open(&mut partitions, partition, now, |open| queue::settle(&open.database, operation_id, outcome))
+    }
+
+    pub fn resolve_operation(
+        &self,
+        partition: &Partition,
+        operation_id: &str,
+        action: &str,
+        revision: Option<i64>,
+        now: i64,
+    ) -> Result<Resolved, EngineError> {
+        let mut partitions = self.lock()?;
+        self.with_open(&mut partitions, partition, now, |open| queue::resolve(&open.database, operation_id, action, revision))
+    }
+
     /// Stored in plain text without a key, so they can be read while the partition is locked.
     pub fn offline_choices(&self, partition: &Partition) -> Result<Vec<String>, EngineError> {
         let _partitions = self.lock()?;
@@ -299,7 +354,10 @@ impl Engine {
             .iter()
             .map(|name| fs::metadata(directory.join(name)).map(|metadata| metadata.len()).unwrap_or(0))
             .sum();
-        let files = directory_size(&directory.join(CHUNK_DIRECTORY));
+        let chunks = directory.join(CHUNK_DIRECTORY);
+        let files = directory_size(&chunks);
+        let original = directory_size(&chunks.join("original"));
+        let reduced = directory_size(&chunks.join("reduced"));
         let status = self.status_locked(&mut partitions, partition, now)?;
         let tables = if status.exists && !status.locked {
             Some(self.with_open(&mut partitions, partition, now, |open| {
@@ -316,7 +374,7 @@ impl Engine {
         } else {
             None
         };
-        Ok(Usage { database, files, tables })
+        Ok(Usage { database, files, original, reduced, tables })
     }
 
     /// Encrypts one file chunk with the partition chunk key. Rust callers only; content does not reach JavaScript.
@@ -340,10 +398,17 @@ impl Engine {
         })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Partitions>, EngineError> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Partitions>, EngineError> {
         self.partitions
             .lock()
             .map_err(|_| EngineError::new("unavailable", "Device engine state is unavailable"))
+    }
+
+    /// Locks for a step of a transfer. Close and wipe cancel under this lock, so a cancelled step cannot reopen.
+    pub(crate) fn lock_unless(&self, cancel: Option<&AtomicBool>) -> Result<MutexGuard<'_, Partitions>, EngineError> {
+        let partitions = self.lock()?;
+        check_cancel(cancel)?;
+        Ok(partitions)
     }
 
     fn status_locked(&self, partitions: &mut Partitions, partition: &Partition, now: i64) -> Result<Status, EngineError> {
@@ -365,28 +430,37 @@ impl Engine {
     }
 
     /// Applies the gate on every call, so a partition locks while it is open.
-    fn with_open<T>(
+    pub(crate) fn with_open<T>(
         &self,
         partitions: &mut Partitions,
         partition: &Partition,
         now: i64,
         action: impl FnOnce(&OpenPartition) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
-        let id = partition.id()?;
-        let directory = self.root.join(&id);
+        self.with_open_id(partitions, &partition.id()?, now, action)
+    }
+
+    pub(crate) fn with_open_id<T>(
+        &self,
+        partitions: &mut Partitions,
+        id: &str,
+        now: i64,
+        action: impl FnOnce(&OpenPartition) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let directory = self.root.join(id);
         if !directory.join(KEY_FILE).is_file() {
-            partitions.remove(&id);
+            partitions.remove(id);
             return Err(EngineError::new("missing", "The partition does not exist"));
         }
         if is_expired(read_gate(&directory), now) {
-            partitions.remove(&id);
+            partitions.remove(id);
             return Err(EngineError::new("locked", "The partition is locked until the next successful refresh"));
         }
-        if !partitions.contains_key(&id) {
-            let open = open_partition(&directory, &id)?;
-            partitions.insert(id.clone(), open);
+        if !partitions.contains_key(id) {
+            let open = open_partition(&directory, id)?;
+            partitions.insert(id.to_string(), open);
         }
-        action(&partitions[&id])
+        action(&partitions[id])
     }
 }
 
@@ -411,11 +485,11 @@ fn open_partition(directory: &Path, id: &str) -> Result<OpenPartition, EngineErr
     database
         .execute_batch("PRAGMA journal_mode = WAL; PRAGMA trusted_schema = OFF;")
         .map_err(sqlite_error)?;
-    if version.rows.first().and_then(|row| row[0].as_i64()).unwrap_or(0) < SCHEMA_VERSION {
-        database
-            .execute_batch(&format!("BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;", sync::SCHEMA))
-            .map_err(sqlite_error)?;
+    let version = version.rows.first().and_then(|row| row[0].as_i64()).unwrap_or(0);
+    if version < SCHEMA_VERSION {
+        sync::upgrade(&database, version, SCHEMA_VERSION)?;
     }
+    files::remove_orphans(&database, directory)?;
     Ok(OpenPartition { database, chunk_key })
 }
 
@@ -469,6 +543,7 @@ fn directory_size(path: &Path) -> u64 {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::files::{FileContent, FileFilter, FileKey, FILE_CHUNK, MAX_TRANSFER};
     use serde_json::json;
 
     const T0: i64 = 1_800_000_000_000;
@@ -877,5 +952,455 @@ mod tests {
         assert_eq!(engine.define_table(&device, &bookmarks("v1"), late).unwrap_err().code, "locked");
         engine.wipe(&device).unwrap();
         assert!(engine.offline_choices(&device).unwrap().is_empty());
+    }
+
+    /// A partition with bookmarks 1 and 2 at sequences 1 and 2.
+    fn synced(engine: &Engine) -> Partition {
+        let device = partition("a");
+        engine.refresh(&device, T0).unwrap();
+        engine.define_table(&device, &bookmarks("v1"), T0).unwrap();
+        apply(engine, &device, json!({ "full": true, "from": null, "cursor": [2, 2], "changes": [
+            { "id": 1, "seq": 1, "record": record(1, "one") },
+            { "id": 2, "seq": 2, "record": record(2, "two") }
+        ] }))
+        .unwrap();
+        device
+    }
+
+    fn operation(operation_id: &str, action: &str, id: i64, data: Value) -> Value {
+        json!({ "operationId": operation_id, "table": "bookmarks", "action": action, "id": id, "revision": 1, "version": "v1", "data": data })
+    }
+
+    fn put(id: i64, title: &str) -> Value {
+        json!({ "table": "bookmarks", "id": id, "record": record(id, title) })
+    }
+
+    fn enqueue(engine: &Engine, device: &Partition, operation: Value, effects: Value) -> Result<Entry, EngineError> {
+        let request = serde_json::from_value(json!({ "operation": operation, "effects": effects })).unwrap();
+        engine.enqueue(device, &request, T0)
+    }
+
+    fn settle(engine: &Engine, device: &Partition, operation_id: &str, outcome: Value) -> Result<Settled, EngineError> {
+        engine.settle_operation(device, operation_id, &serde_json::from_value(outcome).unwrap(), T0)
+    }
+
+    fn entries(engine: &Engine, device: &Partition) -> Vec<(String, &'static str)> {
+        let entries = engine.operations(device, None, None, T0).unwrap();
+        entries.into_iter().map(|entry| (entry.operation_id, entry.state)).collect()
+    }
+
+    fn rows(engine: &Engine, device: &Partition) -> Value {
+        json!(engine.query(device, "SELECT id, title, _pending FROM bookmarks ORDER BY id", &[], T0).unwrap().rows)
+    }
+
+    #[test]
+    fn enqueue_is_atomic_and_idempotent_and_survives_pulls() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+
+        let bad = json!([put(1, "local"), { "table": "bookmarks", "id": 2, "record": { "id": 2, "pinned": "yes" } }]);
+        assert_eq!(enqueue(&engine, &device, operation("a", "update", 1, json!({})), bad).unwrap_err().code, "invalid-argument");
+        assert!(entries(&engine, &device).is_empty());
+        assert_eq!(rows(&engine, &device), json!([[1, "one", 0], [2, "two", 0]]));
+
+        let effects = json!([put(1, "local"), { "table": "bookmarks", "id": 2, "removed": true }]);
+        let stored = enqueue(&engine, &device, operation("a", "update", 1, json!({ "title": "local" })), effects).unwrap();
+        assert_eq!(stored.state, "queued");
+        let again = enqueue(&engine, &device, operation("a", "update", 1, json!({})), json!([put(1, "other")])).unwrap();
+        assert_eq!(again.operation.data, json!({ "title": "local" }));
+        assert_eq!(entries(&engine, &device).len(), 1);
+        assert_eq!(rows(&engine, &device), json!([[1, "local", 1]]));
+
+        apply(&engine, &device, json!({ "full": false, "from": [2, 2], "cursor": [4, 2], "changes": [
+            { "id": 1, "seq": 3, "record": record(1, "server") },
+            { "id": 2, "seq": 4, "record": record(2, "server two") }
+        ] }))
+        .unwrap();
+        assert_eq!(rows(&engine, &device), json!([[1, "local", 1]]));
+        assert_eq!(count(&engine, &device, "SELECT f_title FROM _t_bookmarks WHERE id = 1"), json!("server"));
+
+        assert_eq!(engine.drop_table(&device, "bookmarks", T0).unwrap_err().code, "queued-operations");
+        let mut changed = bookmarks("v2");
+        changed.fields.get_mut("title").unwrap().options.clear();
+        assert_eq!(engine.define_table(&device, &changed, T0).unwrap(), TableChange::Rebuilt);
+        assert_eq!(rows(&engine, &device), json!([[1, "local", 1]]));
+        apply(&engine, &device, json!({ "full": true, "from": null, "cursor": [0, 0], "changes": [] })).unwrap();
+        apply(&engine, &device, json!({ "epoch": "e2", "full": true, "from": null, "cursor": [0, 0], "changes": [] })).unwrap();
+        assert_eq!(rows(&engine, &device), json!([[1, "local", 1]]));
+        engine.close(&device).unwrap();
+        assert_eq!(entries(&engine, &device), vec![("a".to_string(), "queued")]);
+    }
+
+    #[test]
+    fn a_refused_outcome_pauses_the_operation_until_it_is_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+        assert_eq!(settle(&engine, &device, "a", json!({ "outcome": "conflict" })).unwrap_err().code, "missing-operation");
+
+        for outcome in ["conflict", "forbidden", "not-found", "invalid", "schema"] {
+            enqueue(&engine, &device, operation("a", "update", 1, json!({})), json!([put(1, "first")])).unwrap();
+            enqueue(&engine, &device, operation("b", "update", 1, json!({})), json!([put(1, "second")])).unwrap();
+            let settled = settle(&engine, &device, "a", json!({ "outcome": outcome, "detail": 1 })).unwrap();
+            let entry = settled.entry.unwrap();
+            assert_eq!((entry.state, entry.outcome), ("paused", Some(json!({ "outcome": outcome, "detail": 1 }))));
+            assert_eq!(entries(&engine, &device), vec![("a".to_string(), "paused"), ("b".to_string(), "waiting")]);
+            assert_eq!(engine.operations(&device, Some("waiting"), Some(1), T0).unwrap()[0].operation_id, "b");
+            assert_eq!(rows(&engine, &device)[0], json!([1, "second", 1]));
+            for id in ["a", "b"] {
+                assert_eq!(engine.resolve_operation(&device, id, "discard", None, T0).unwrap().discarded, vec![id]);
+            }
+            assert_eq!(rows(&engine, &device)[0], json!([1, "one", 0]));
+        }
+        assert_eq!(settle(&engine, &device, "a", json!({ "outcome": "maybe" })).unwrap_err().code, "invalid-argument");
+
+        enqueue(&engine, &device, operation("a", "update", 1, json!({})), json!([put(1, "first")])).unwrap();
+        enqueue(&engine, &device, operation("b", "update", 1, json!({})), json!([put(1, "second")])).unwrap();
+        assert_eq!(engine.resolve_operation(&device, "a", "retry", None, T0).unwrap_err().code, "not-paused");
+        settle(&engine, &device, "a", json!({ "outcome": "conflict" })).unwrap();
+        let retried = engine.resolve_operation(&device, "a", "retry", Some(5), T0).unwrap().entry.unwrap();
+        assert_ne!(retried.operation_id, "a");
+        assert_eq!((retried.state, retried.operation.revision, retried.outcome), ("queued", Some(5), None));
+        let all = engine.operations(&device, None, None, T0).unwrap();
+        assert_eq!((all[0].operation_id.clone(), all[1].operation.revision), (retried.operation_id, Some(5)));
+    }
+
+    #[test]
+    fn an_applied_outcome_stores_the_record_by_sequence_and_drops_the_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+        enqueue(&engine, &device, operation("a", "update", 1, json!({})), json!([put(1, "first")])).unwrap();
+        enqueue(&engine, &device, operation("b", "update", 1, json!({})), json!([put(1, "second")])).unwrap();
+        let mut applied = record(1, "applied");
+        applied["revision"] = json!(2);
+        let settled = settle(&engine, &device, "a", json!({ "outcome": "applied", "seq": 3, "record": applied })).unwrap();
+        assert!(settled.entry.is_none() && settled.replaced.is_none());
+        let left = engine.operations(&device, None, None, T0).unwrap();
+        assert_eq!((left.len(), left[0].operation.revision), (1, Some(2)));
+        assert_eq!(rows(&engine, &device)[0], json!([1, "second", 1]));
+        assert_eq!(count(&engine, &device, "SELECT f_title FROM _t_bookmarks WHERE id = 1"), json!("applied"));
+        settle(&engine, &device, "b", json!({ "outcome": "applied", "seq": 4, "record": record(1, "final") })).unwrap();
+        assert_eq!(rows(&engine, &device)[0], json!([1, "final", 0]));
+
+        // A cursor past the entry already has a newer state, here a removal.
+        enqueue(&engine, &device, operation("c", "update", 2, json!({})), json!([put(2, "mine")])).unwrap();
+        apply(&engine, &device, json!({ "full": false, "from": [2, 2], "cursor": [9, 2], "changes": [
+            { "id": 2, "seq": 9, "removed": true }
+        ] }))
+        .unwrap();
+        settle(&engine, &device, "c", json!({ "outcome": "applied", "seq": 8, "record": record(2, "old") })).unwrap();
+        assert_eq!(rows(&engine, &device), json!([[1, "final", 0]]));
+
+        enqueue(&engine, &device, operation("d", "delete", 1, json!({})), json!([{ "table": "bookmarks", "id": 1, "removed": true }])).unwrap();
+        settle(&engine, &device, "d", json!({ "outcome": "applied", "seq": 10 })).unwrap();
+        assert_eq!(rows(&engine, &device), json!([]));
+        assert!(entries(&engine, &device).is_empty());
+    }
+
+    #[test]
+    fn an_insert_with_its_assignment_is_sent_and_leaves_no_temporary_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+        let assignments = json!({ "type": "assignments", "version": "s1", "fields": { "record": { "type": "ref" } } });
+        engine.define_table(&device, &serde_json::from_value(assignments).unwrap(), T0).unwrap();
+        let assigned = json!({ "table": "assignments", "id": -1, "record": { "id": -1, "record": -1 } });
+        enqueue(&engine, &device, operation("a", "insert", -1, json!({ "title": "new" })), json!([put(-1, "new"), assigned])).unwrap();
+        assert_eq!(entries(&engine, &device), vec![("a".to_string(), "queued")]);
+        assert_eq!(count(&engine, &device, "SELECT record FROM assignments"), json!(-1));
+
+        settle(&engine, &device, "a", json!({ "outcome": "applied", "seq": 3, "record": record(7, "new") })).unwrap();
+        assert_eq!(rows(&engine, &device), json!([[1, "one", 0], [2, "two", 0], [7, "new", 0]]));
+        assert_eq!(count(&engine, &device, "SELECT COUNT(*) FROM assignments"), json!(0));
+    }
+
+    #[test]
+    fn an_applied_insert_replaces_the_temporary_id_everywhere() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+        let lists = serde_json::from_value(json!({ "type": "lists", "version": "l1", "fields": { "items": { "type": "refs" } } })).unwrap();
+        engine.define_table(&device, &lists, T0).unwrap();
+
+        enqueue(&engine, &device, operation("a", "insert", -1, json!({ "title": "new" })), json!([put(-1, "new")])).unwrap();
+        enqueue(&engine, &device, operation("b", "update", -1, json!({})), json!([put(-1, "edited")])).unwrap();
+        let mut child = record(-2, "child");
+        child["folder"] = json!(-1);
+        enqueue(&engine, &device, operation("c", "insert", -2, json!({ "folder": -1 })), json!([{ "table": "bookmarks", "id": -2, "record": child }])).unwrap();
+        let list = json!({ "operationId": "d", "table": "lists", "action": "insert", "id": -3, "version": "l1", "data": { "items": [1, -1] } });
+        enqueue(&engine, &device, list, json!([{ "table": "lists", "id": -3, "record": { "id": -3, "items": [1, -1] } }])).unwrap();
+        let states: Vec<_> = entries(&engine, &device).into_iter().map(|entry| entry.1).collect();
+        assert_eq!(states, ["queued", "waiting", "waiting", "waiting"]);
+        assert_eq!(enqueue(&engine, &device, operation("e", "insert", -1, json!({})), json!([])).unwrap_err().code, "temporary-id-in-use");
+
+        let settled = settle(&engine, &device, "a", json!({ "outcome": "applied", "seq": 3, "record": record(7, "new") })).unwrap();
+        let replaced = settled.replaced.unwrap();
+        assert_eq!((replaced.table.as_str(), replaced.from, replaced.to), ("bookmarks", -1, 7));
+        let left = engine.operations(&device, None, None, T0).unwrap();
+        assert!(left.iter().all(|entry| entry.state == "queued"));
+        assert_eq!((left[0].operation.id, left[1].operation.data.clone()), (7, json!({ "folder": 7 })));
+        assert_eq!(left[2].operation.data, json!({ "items": [1, 7] }));
+        assert_eq!(rows(&engine, &device), json!([[-2, "child", 1], [1, "one", 0], [2, "two", 0], [7, "edited", 1]]));
+        assert_eq!(count(&engine, &device, "SELECT folder FROM bookmarks WHERE id = -2"), json!(7));
+        assert_eq!(count(&engine, &device, "SELECT items FROM lists"), json!("[1,7]"));
+        let late = enqueue(&engine, &device, operation("f", "update", -1, json!({})), json!([put(-1, "late")])).unwrap();
+        assert_eq!((late.operation.id, late.effects[0].id), (7, 7));
+        assert_eq!(enqueue(&engine, &device, operation("g", "insert", -1, json!({})), json!([])).unwrap_err().code, "temporary-id-in-use");
+
+        enqueue(&engine, &device, operation("h", "update", 2, json!({ "folder": -2 })), json!([])).unwrap();
+        let resolved = engine.resolve_operation(&device, "c", "discard", None, T0).unwrap();
+        assert_eq!((resolved.discarded, resolved.paused), (vec!["c".to_string()], vec!["h".to_string()]));
+    }
+
+    #[test]
+    fn personal_revision_is_stored_and_follows_applied_operations() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+        let personal = |title: &str, revision: i64| {
+            let mut value = record(1, title);
+            value["personalRevision"] = json!(revision);
+            value
+        };
+        let effect = |title: &str| json!([{ "table": "bookmarks", "id": 1, "record": personal(title, 1) }]);
+        enqueue(&engine, &device, operation("a", "personal", 1, json!({})), effect("mine")).unwrap();
+        enqueue(&engine, &device, operation("b", "update", 1, json!({})), effect("edited")).unwrap();
+        let other = json!({ "operationId": "b", "outcome": "applied" });
+        assert_eq!(settle(&engine, &device, "a", other).unwrap_err().code, "invalid-argument");
+        let outcome = json!({ "operationId": "a", "outcome": "applied", "id": 1, "seq": 3, "record": personal("mine", 2) });
+        settle(&engine, &device, "a", outcome).unwrap();
+        let sql = "SELECT title, \"personalRevision\", _pending FROM bookmarks WHERE id = 1";
+        assert_eq!(engine.query(&device, sql, &[], T0).unwrap().rows[0], vec![json!("edited"), json!(2), json!(1)]);
+        settle(&engine, &device, "b", json!({ "outcome": "applied", "seq": 4, "record": personal("edited", 2) })).unwrap();
+        assert_eq!(engine.query(&device, sql, &[], T0).unwrap().rows[0], vec![json!("edited"), json!(2), json!(0)]);
+
+        enqueue(&engine, &device, operation("c", "insert", -1, json!({})), json!([put(-1, "new")])).unwrap();
+        settle(&engine, &device, "c", json!({ "outcome": "applied", "id": 7 })).unwrap();
+        assert!(entries(&engine, &device).is_empty());
+
+        let mut reserved = bookmarks("v2");
+        reserved.fields.insert("personalRevision".into(), serde_json::from_value(json!({ "type": "number" })).unwrap());
+        assert_eq!(engine.define_table(&device, &reserved, T0).unwrap_err().code, "invalid-argument");
+    }
+
+    #[test]
+    fn viewer_requests_must_come_from_the_app() {
+        use crate::files::trusted_source;
+        assert!(trusted_source(None, None, None));
+        assert!(trusted_source(Some("http://tauri.localhost"), Some("http://tauri.localhost/"), None));
+        assert!(trusted_source(None, Some("tauri://localhost/index.html"), None));
+        assert!(trusted_source(Some("http://localhost:1420"), None, Some("http://localhost:1420")));
+        for source in ["null", "https://evil.example", "http://tauri.localhost.evil.example", "http://localhost:1420"] {
+            assert!(!trusted_source(Some(source), None, None), "{source}");
+            assert!(!trusted_source(None, Some(source), None), "{source}");
+        }
+    }
+
+    #[test]
+    fn an_older_partition_upgrades_without_losing_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+        execute(
+            &engine,
+            &device,
+            "DROP VIEW bookmarks; DROP TABLE _l_bookmarks; DROP TABLE _queue; DROP TABLE _ids; DROP TABLE _files;
+             CREATE VIEW bookmarks AS SELECT id, f_title AS title FROM _t_bookmarks WHERE _removed = 0;
+             ALTER TABLE _t_bookmarks DROP COLUMN personal_revision; PRAGMA user_version = 2;",
+        );
+        engine.close(&device).unwrap();
+        assert_eq!(rows(&engine, &device), json!([[1, "one", 0], [2, "two", 0]]));
+        // The next full pull fills `personalRevision`.
+        let state = engine.sync_state(&device, T0).unwrap();
+        assert_eq!((state.tables["bookmarks"].cursor, state.tables["bookmarks"].full), (None, false));
+        let mut current = record(1, "one");
+        current["personalRevision"] = json!(3);
+        apply(&engine, &device, json!({ "full": true, "from": null, "cursor": [2, 2], "changes": [
+            { "id": 1, "seq": 1, "record": current },
+            { "id": 2, "seq": 2, "record": record(2, "two") }
+        ] }))
+        .unwrap();
+        assert_eq!(count(&engine, &device, "SELECT \"personalRevision\" FROM bookmarks WHERE id = 1"), json!(3));
+        assert!(entries(&engine, &device).is_empty());
+    }
+
+    #[test]
+    fn a_partition_without_the_journal_upgrades_with_its_queued_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = synced(&engine);
+        enqueue(&engine, &device, operation("a", "update", 1, json!({})), json!([put(1, "local")])).unwrap();
+        execute(&engine, &device, "DROP TABLE _journal; PRAGMA user_version = 3;");
+        engine.close(&device).unwrap();
+
+        let rule = serde_json::from_value(json!({ "type": "rule" })).unwrap();
+        assert_eq!(engine.journal(&device, "1", rule, T0).unwrap(), json!(null));
+        assert_eq!(rows(&engine, &device), json!([[1, "local", 1], [2, "two", 0]]));
+        assert_eq!(entries(&engine, &device), vec![("a".to_string(), "queued")]);
+    }
+
+    const CHUNK: usize = FILE_CHUNK as usize;
+
+    fn file_key(file: &str, profile: &str) -> FileKey {
+        FileKey { file_id: file.into(), version_id: "v1".into(), profile: profile.into() }
+    }
+
+    fn content(bytes: &[u8]) -> FileContent {
+        FileContent { size: bytes.len() as u64, sha256: keys::hex(&Sha256::digest(bytes)).to_string(), content_type: Some("image/png".into()) }
+    }
+
+    fn bytes(length: usize, seed: u8) -> Vec<u8> {
+        (0..length).map(|index| (index % 251) as u8 ^ seed).collect()
+    }
+
+    fn publish(engine: &Engine, device: &Partition, key: &FileKey, data: &[u8]) -> PathBuf {
+        engine.begin_file(device, key, &content(data), T0).unwrap();
+        for (index, part) in data.chunks(2 * CHUNK).enumerate() {
+            engine.write_file(device, key, (index * 2 * CHUNK) as u64, part, T0).unwrap();
+        }
+        assert!(engine.commit_file(device, key, T0).unwrap().complete);
+        let path = engine.file_path(device, key, T0).unwrap().unwrap();
+        let category = if key.profile == "original" { "original" } else { "reduced" };
+        engine.root.join(device.id().unwrap()).join(CHUNK_DIRECTORY).join(category).join(path.split_once('.').unwrap().1)
+    }
+
+    fn read(engine: &Engine, device: &Partition, key: &FileKey, offset: usize, length: usize) -> Result<Vec<u8>, &'static str> {
+        engine.read_file(device, key, offset as u64, length as u64, T0).map(|bytes| bytes.to_vec()).map_err(|error| error.code)
+    }
+
+    #[test]
+    fn file_ranges_cover_empty_boundary_and_final_chunks() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = partition("a");
+        engine.refresh(&device, T0).unwrap();
+        for (name, size) in [("empty", 0), ("exact", 2 * CHUNK), ("tail", 2 * CHUNK + 5)] {
+            let (key, data) = (file_key(name, "original"), bytes(size, 1));
+            publish(&engine, &device, &key, &data);
+            assert_eq!(read(&engine, &device, &key, size, 10).unwrap(), Vec::<u8>::new());
+            assert_eq!(read(&engine, &device, &key, size + 1, 1), Err("invalid-range"));
+            assert_eq!(read(&engine, &device, &key, 0, MAX_TRANSFER as usize + 1), Err("invalid-range"));
+            assert_eq!(read(&engine, &device, &key, 0, MAX_TRANSFER as usize).unwrap(), data);
+            if size > 0 {
+                assert_eq!(read(&engine, &device, &key, CHUNK - 3, 6).unwrap(), data[CHUNK - 3..CHUNK + 3]);
+                assert_eq!(read(&engine, &device, &key, CHUNK, CHUNK).unwrap(), data[CHUNK..2 * CHUNK]);
+                assert_eq!(read(&engine, &device, &key, size - 4, 100).unwrap(), data[size - 4..]);
+            }
+        }
+    }
+
+    #[test]
+    fn staged_writes_resume_and_publish_only_verified_content() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = partition("a");
+        engine.refresh(&device, T0).unwrap();
+        let (key, data) = (file_key("f", "original"), bytes(CHUNK * 2 + 7, 1));
+        let info = engine.begin_file(&device, &key, &content(&data), T0).unwrap();
+        assert!(!info.complete && info.written == 0);
+        assert_eq!(engine.write_file(&device, &key, 0, &data[..5], T0).unwrap_err().code, "invalid-argument");
+        engine.write_file(&device, &key, 0, &data[..CHUNK], T0).unwrap();
+        assert_eq!(engine.commit_file(&device, &key, T0).unwrap_err().code, "incomplete");
+        assert_eq!(read(&engine, &device, &key, 0, 1), Err("missing-file"));
+        assert_eq!(engine.file_path(&device, &key, T0).unwrap(), None);
+
+        // An interrupted write leaves part of a chunk, which the resumed write replaces.
+        let directory = root.path().join(device.id().unwrap()).join(CHUNK_DIRECTORY).join("original");
+        let staged = fs::read_dir(&directory).unwrap().next().unwrap().unwrap().path();
+        fs::OpenOptions::new().append(true).open(&staged).unwrap().write_all(&[9; 100]).unwrap();
+        engine.close(&device).unwrap();
+        assert_eq!(engine.begin_file(&device, &key, &content(&data), T0).unwrap().written, FILE_CHUNK);
+        assert_eq!(engine.write_file(&device, &key, 0, &data[..CHUNK], T0).unwrap_err().code, "invalid-offset");
+        engine.write_file(&device, &key, FILE_CHUNK, &data[CHUNK..], T0).unwrap();
+        assert!(engine.commit_file(&device, &key, T0).unwrap().complete);
+        assert!(engine.commit_file(&device, &key, T0).unwrap().complete);
+        assert!(engine.begin_file(&device, &key, &content(&data), T0).unwrap().complete);
+        assert_eq!(read(&engine, &device, &key, CHUNK, CHUNK + 7).unwrap(), data[CHUNK..]);
+
+        // A wrong hash deletes the staged copy and keeps the published one.
+        let mut wrong = content(&bytes(10, 2));
+        wrong.sha256 = content(b"other").sha256;
+        engine.begin_file(&device, &key, &wrong, T0).unwrap();
+        engine.write_file(&device, &key, 0, &bytes(10, 2), T0).unwrap();
+        assert_eq!(engine.commit_file(&device, &key, T0).unwrap_err().code, "hash-mismatch");
+        assert_eq!(read(&engine, &device, &key, 0, 4).unwrap(), data[..4]);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+
+        engine.begin_file(&device, &file_key("g", "original"), &content(&data), T0).unwrap();
+        assert!(engine.abort_file(&device, &file_key("g", "original"), T0).unwrap());
+        publish(&engine, &device, &file_key("f", "small"), b"small");
+        fs::write(directory.join("orphan"), b"x").unwrap();
+        engine.close(&device).unwrap();
+        let filter = |file: &str| FileFilter { file_id: Some(file.into()), version_id: None, profile: None };
+        assert_eq!(engine.list_files(&device, &filter("f"), T0).unwrap().len(), 2);
+        assert!(!directory.join("orphan").exists());
+        let usage = engine.usage(&device, T0).unwrap();
+        assert_eq!((usage.original, usage.reduced, usage.files), (data.len() as u64 + 120, 45, data.len() as u64 + 165));
+        assert_eq!(engine.delete_files(&device, &filter("f"), T0).unwrap(), 2);
+        assert_eq!(engine.usage(&device, T0).unwrap().files, 0);
+    }
+
+    #[test]
+    fn changed_stored_chunks_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = partition("a");
+        engine.refresh(&device, T0).unwrap();
+        let (first, second) = (file_key("first", "original"), file_key("second", "original"));
+        let first_path = publish(&engine, &device, &first, &bytes(2 * CHUNK, 1));
+        let second_path = publish(&engine, &device, &second, &bytes(2 * CHUNK, 2));
+        let original = fs::read(&first_path).unwrap();
+        let sealed = original.len() / 2;
+
+        let reordered = [&original[sealed..], &original[..sealed]].concat();
+        for changed in [reordered, original[..sealed].to_vec(), original[..original.len() - 1].to_vec(), fs::read(&second_path).unwrap()] {
+            fs::write(&first_path, changed).unwrap();
+            assert_eq!(read(&engine, &device, &first, 0, 10), Err("unreadable"));
+        }
+        fs::write(&first_path, &original).unwrap();
+        assert!(read(&engine, &device, &first, 0, 10).is_ok());
+    }
+
+    #[test]
+    fn locked_and_wiped_stores_return_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(root.path().into());
+        let device = partition("a");
+        engine.refresh(&device, T0).unwrap();
+        let key = file_key("f", "original");
+        publish(&engine, &device, &key, b"0123456789");
+        let path = engine.file_path(&device, &key, T0).unwrap().unwrap();
+
+        let served = engine.serve_file(&path, None, false, T0);
+        assert_eq!((served.status, served.body.as_slice()), (200, &b"0123456789"[..]));
+        for (range, status, body) in [("bytes=2-4", 206, "234"), ("bytes=-3", 206, "789"), ("bytes=8-", 206, "89"), ("bytes=10-", 416, "")] {
+            let served = engine.serve_file(&path, Some(range), false, T0);
+            assert_eq!((served.status, served.body.as_slice()), (status, body.as_bytes()), "{range}");
+        }
+        assert!(engine.serve_file(&path, None, true, T0).body.is_empty());
+        let beyond = engine.serve_file(&path, Some("bytes=20-30"), false, T0);
+        assert!(beyond.headers.contains(&("Content-Range", "bytes */10".to_string())));
+        let suffix = engine.serve_file(&path, Some("bytes=-30"), false, T0);
+        assert!(suffix.headers.contains(&("Content-Range", "bytes 0-9/10".to_string())));
+        for key in [file_key("..\\..\\x", "original"), file_key("f", "original")] {
+            assert_eq!(engine.file_path(&device, &key, T0).unwrap().is_some(), key.file_id == "f");
+        }
+        assert_eq!(engine.begin_file(&device, &file_key("f", "..\\x"), &content(b"x"), T0).unwrap_err().code, "invalid-argument");
+        assert_eq!(engine.serve_file(&format!("{}.{}", "0".repeat(64), "0".repeat(32)), None, false, T0).status, 404);
+        assert_eq!(engine.serve_file("../key", None, false, T0).status, 404);
+
+        let late = T0 + LOCK_AFTER_MS + 1;
+        assert_eq!(engine.serve_file(&path, None, false, late).status, 403);
+        assert_eq!(engine.read_file(&device, &key, 0, 1, late).unwrap_err().code, "locked");
+        assert_eq!(engine.begin_file(&device, &key, &content(b"x"), late).unwrap_err().code, "locked");
+        assert_eq!(engine.file_path(&device, &key, late).unwrap_err().code, "locked");
+
+        engine.wipe(&device).unwrap();
+        assert_eq!(engine.serve_file(&path, None, false, T0).status, 404);
+        assert_eq!(read(&engine, &device, &key, 0, 1), Err("missing"));
+        engine.refresh(&device, T0).unwrap();
+        assert_eq!(read(&engine, &device, &key, 0, 1), Err("missing-file"));
     }
 }

@@ -14,6 +14,22 @@ const COMMANDS: &[&str] = &[
     "apply_page",
     "offline_choices",
     "set_offline_choices",
+    "enqueue",
+    "operations",
+    "settle_operation",
+    "resolve_operation",
+    "begin_file_write",
+    "write_file_chunk",
+    "commit_file_write",
+    "abort_file_write",
+    "read_file",
+    "list_files",
+    "delete_files",
+    "file_path",
+    "journal",
+    "download_file",
+    "upload_file",
+    "cancel_transfer",
 ];
 
 fn main() {

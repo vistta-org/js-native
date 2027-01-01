@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-begin-file-write"
+description = "Enables the begin_file_write command without any pre-configured scope."
+commands.allow = ["begin_file_write"]
+
+[[permission]]
+identifier = "deny-begin-file-write"
+description = "Denies the begin_file_write command without any pre-configured scope."
+commands.deny = ["begin_file_write"]

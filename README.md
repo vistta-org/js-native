@@ -822,7 +822,18 @@ resurrecting a committed backup after a later deletion. `watchSyncDirectory()`
 uses recursive desktop notifications plus polling; Android polls. Notifications
 are reconciliation hints, never deletion evidence.
 
-Android scans, hashes, writes, recovery, and streamed reads hold a bounded
+`removeSyncEntry(root, path, { expected, sha256 })` removes one file or one
+empty folder (omit both options for a folder). A file is removed only if its
+fingerprint and SHA-256 still match, and only after a recoverable copy exists;
+the copy is kept for 30 days and there is no permanent delete. A folder with any
+content, including internal files, is refused. `createSyncFolder(root, path)`
+creates one folder, succeeds if it exists, and refuses if a file has the name.
+The `recoverableRemoval` and `folderCreation` capabilities report support.
+`recoverSyncDirectory()` restores an uncommitted removal without overwriting
+anything and never restores a committed one.
+
+Android scans, hashes, writes, removals, recovery, and streamed
+reads hold a bounded
 `foregroundServiceType="dataSync"` lease. The service stops when the operation
 finishes and implements the platform timeout callback; it does not make an
 unbounded WebView task durable or bypass Android background-start restrictions.
@@ -878,7 +889,12 @@ await DeviceEngine.wipe(partition); // sign-out, device removal, account recover
   `query-denied`.
 - Errors carry a `code`: `invalid-argument`, `missing`, `locked`,
   `keystore-unavailable`, `keystore-failed`, `unreadable`, `query-denied`,
-  `query-failed`, `sqlite`, `io`, `unavailable`, or `unsupported`.
+  `query-failed`, `missing-table`, `stale-cursor`, `table-paused`,
+  `missing-operation`, `temporary-id-in-use`, `queued-operations`,
+  `not-paused`, `missing-file`, `incomplete`, `hash-mismatch`,
+  `invalid-offset`, `invalid-range`, `journal-conflict`,
+  `enrollment-required`, `sqlite`, `io`, `disk-full`, `unavailable`, or
+  `unsupported`. Transfers add the codes listed on `isLocked`.
 - Platforms: the plugin builds on desktop and Android. Windows (DPAPI,
   current user), Android (Android Keystore), macOS (Keychain), and Linux
   (Secret Service) have a keystore. The macOS and Linux keystores are not
@@ -891,6 +907,134 @@ await DeviceEngine.wipe(partition); // sign-out, device removal, account recover
   Secret Service, Linux reports `keystore-unavailable`.
   Data lives in the local (not roaming) app data folder under
   `device-engine/`. Tests: `cargo test` in `rust/plugins/device-engine/`.
+
+#### Operation queue
+
+```javascript
+await DeviceEngine.enqueue(partition, {
+  operation: { operationId: crypto.randomUUID(), table: "bookmarks", action: "insert", id: -1, version, data },
+  effects: [{ table: "bookmarks", id: -1, record }],
+});
+for (const entry of await DeviceEngine.operations(partition, { state: "queued", limit: 1 })) {
+  await DeviceEngine.settleOperation(partition, entry.operationId, await send(entry.operation));
+}
+```
+
+- `enqueue` stores the operation and its effects in one transaction. The
+  same `operationId` again returns the stored entry. `operationId` is unique
+  only while the entry is queued; do not reuse it after it settles.
+- An effect is `{ table, id, record }` with the whole record, or
+  `{ table, id, removed: true }`. Rows with effects show that local version
+  in the table view with `_pending` 1, while `applyPage` keeps updating the
+  server copy. The last queued effect on a row wins, so discarding an
+  earlier operation keeps what later full records contain. An operation
+  without effects does not mark a row.
+- Settle operations in order, one at a time. `applied` stores the record by
+  the page sequence rule, so a row that a later page already delivered or
+  removed stays as that page left it. It also moves later operations made
+  on the same revision to the new one.
+- A temporary ID is negative and unique across tables. An applied insert
+  replaces it in operation IDs, effects, and `ref` and `refs` fields, also
+  in operations enqueued later.
+- `settleOperation` takes the server's
+  `{ operationId, outcome, id?, record?, seq?, message? }`.
+- Every table view has `personalRevision`, null without per-user values. The
+  name is reserved. Upgrading a partition adds it in place; tables with
+  `shareCustomValues` fields then run one full pull to fill it.
+- Entries are never dropped by a table rebuild, a full pull, or a new epoch.
+  `wipe` deletes them.
+
+#### File store
+
+```javascript
+const key = { fileId, versionId, profile: "original" };
+let { written, complete } = await DeviceEngine.beginFileWrite(partition, key, { size: blob.size, sha256, contentType: blob.type });
+for (; !complete && written < blob.size; ) {
+  const part = new Uint8Array(await blob.slice(written, written + DeviceEngine.MAX_TRANSFER).arrayBuffer());
+  written = await DeviceEngine.writeFileChunk(partition, key, written, part);
+}
+if (!complete) await DeviceEngine.commitFileWrite(partition, key);
+video.src = await DeviceEngine.fileUrl(partition, key);
+```
+
+- Copies are kept under `chunks/original/` and `chunks/reduced/` in the
+  partition folder, in 1 MiB (`FILE_CHUNK`) chunks, each with its own nonce
+  and bound to the partition, file, version, profile, position, and final
+  flag. `usage` reports `files`, `original`, and `reduced` bytes on disk.
+- A staged write is not readable until `commitFileWrite` verifies its
+  SHA-256. It survives a restart; `beginFileWrite` returns where to
+  continue. `abortFileWrite`, `listFiles`, `deleteFiles`, and `readFile`
+  complete the API. A lock refuses every call; `wipe` deletes the key first.
+- `fileUrl` uses the `vistta-file` protocol:
+  `http://vistta-file.localhost/<partition id>.<random name>` on Windows and
+  Android, `vistta-file://localhost/...` on macOS and Linux. It answers
+  `GET` and `HEAD` with 200, 206 (one byte range, at most 4 MiB), 403
+  (locked or another origin), 404, 405, 413, or 416. A request without
+  `Range` returns the whole file from memory, up to 256 MiB (413 above).
+  `Origin` and `Referer`, when sent, must be the app's own (or the dev server
+  in development); a request without both needs only the unguessable URL.
+  Only image, video, audio, PDF, and plain text content types are kept, and
+  all but PDF are sandboxed. An app with a Content Security Policy must allow
+  the scheme.
+- Byte ranges on Android are not verified on a device: Android WebView may
+  apply the `Range` offset again to a partial response.
+- Native transfers, below, move content to and from the server without it
+  reaching JavaScript.
+
+#### Transfers
+
+```javascript
+const onProgress = ({ transferred, size }) => show(transferred / size);
+// The server issues a ticket for one file version, direction, and profile.
+await DeviceEngine.downloadFile(partition, { url, ticket, key, size, sha256, contentType }, { onProgress });
+await DeviceEngine.uploadFile(partition, { url, ticket, key }, { onProgress });
+await DeviceEngine.cancelTransfer(partition, key);
+```
+
+- `url` must be on `partition.origin`; redirects are not followed. The ticket
+  is sent in the `x-transfer-ticket` header, without cookies.
+- Downloads request at most 8 MiB at a time with `Range` and
+  `If-Range: "<sha256>"`, require that `ETag`, keep whole 1 MiB chunks of an
+  interrupted download, and publish after verifying size and SHA-256.
+  Uploads send 8 MiB chunks of a published copy from the offset of the
+  server; completing the upload session stays with the caller.
+- At most 3 transfers run at once and 64 run or wait; a copy transfers once
+  at a time (`busy`). `cancelTransfer`, `close`, and `wipe` end them with
+  `cancelled`, and a lock with `locked`. Nothing is retried.
+- Desktop checks certificates with the operating system, private CAs
+  included, permits plain HTTP, and uses the system proxy. Android uses the
+  roots and the cleartext rule of the app's network security configuration
+  (`cleartext-denied`): by default release builds refuse plain HTTP and do
+  not trust user-installed CAs, like the WebView. Per-domain trust anchors,
+  certificate pins, and the Android system proxy are not applied, and an
+  untrusted certificate reports `offline` with the cause in the message.
+- TLS is rustls with the `ring` provider, which has no post-quantum key
+  exchange.
+
+#### File-sync journal
+
+```javascript
+const journal = (request) => DeviceEngine.journal(partition, String(ruleId), request);
+await journal({ type: "requireEnrollment", ruleRevision, recoveryEpoch });
+await journal({ type: "recordIntent", operationId, path, sourceFingerprint });
+await journal({ type: "commitVerifiedOutcome", operationId, baseline: { path, ...verified } });
+```
+
+- One typed command serves every request, so the WebView sends no SQL and
+  each multi-record transition is one transaction in the engine. It resolves
+  after the commit. The request types are documented on `journal`.
+- Rows are kept per partition and rule. An enrollment stages its baselines in
+  batches of at most 256 (`stageBaselines`), then `enroll` replaces the
+  enrollment, baselines, pending work, and scan at once. Local edits stay.
+- Scan pages and reads hold at most 256 entries. Paths are ordered by their
+  UTF-8 bytes.
+- A rule has one pending intent. `requireEnrollment` fails with
+  `enrollment-required` when the rule was never enrolled or its revision or
+  recovery epoch changed.
+- A locked, missing, or wiped partition rejects every request; it never reads
+  as an empty journal. `wipe` deletes the journal with the partition and
+  touches no file outside it.
+- A partition created before the journal gets its table in place.
 
 ### Haptics
 

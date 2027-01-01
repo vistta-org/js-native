@@ -187,6 +187,27 @@ export async function replaceSyncFile(root, relativePath, chunks, { expected = n
   }
 }
 
+/**
+ * Removes a file to the recovery area, given its fingerprint and SHA-256, or an empty folder without them.
+ *
+ * @param {string} root
+ * @param {string} relativePath
+ * @param {{ expected?: FileFingerprint | null, sha256?: string | null }} [options]
+ */
+export async function removeSyncEntry(root, relativePath, { expected = null, sha256 = null } = {}) {
+  requireRoot(root);
+  requireRelativePath(relativePath);
+  if (!expected !== !sha256) throw new TypeError("Removing a file requires its fingerprint and hash");
+  return command("remove_entry", { root, relativePath, expected, sha256 });
+}
+
+/** Creates one folder below the root; an existing folder is accepted. */
+export async function createSyncFolder(root, relativePath) {
+  requireRoot(root);
+  requireRelativePath(relativePath);
+  return command("create_folder", { root, relativePath });
+}
+
 export async function recoverSyncDirectory(root) {
   requireRoot(root);
   return command("recover_root", { root });
@@ -270,6 +291,8 @@ function unsupported(reason) {
     foregroundLifecycle: false,
     watch: false,
     stableIdentity: false,
+    recoverableRemoval: false,
+    folderCreation: false,
     supported: false,
     reason,
   };

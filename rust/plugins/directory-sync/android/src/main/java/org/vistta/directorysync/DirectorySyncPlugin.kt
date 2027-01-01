@@ -70,6 +70,20 @@ class BeginWriteArgs {
 }
 
 @InvokeArg
+class RemoveEntryArgs {
+    lateinit var root: String
+    lateinit var relativePath: String
+    var expected: FingerprintArgs? = null
+    var sha256: String? = null
+}
+
+@InvokeArg
+class CreateFolderArgs {
+    lateinit var root: String
+    lateinit var relativePath: String
+}
+
+@InvokeArg
 class WriteChunkArgs {
     lateinit var id: String
     lateinit var data: String
@@ -214,6 +228,20 @@ class DirectorySyncPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun removeEntry(invoke: Invoke) {
+        val args = invoke.parseArgs(RemoveEntryArgs::class.java)
+        run(invoke, UUID.randomUUID().toString()) {
+            store.removeEntry(args.root, args.relativePath, args.expected?.value(), args.sha256)
+        }
+    }
+
+    @Command
+    fun createFolder(invoke: Invoke) = run(invoke) {
+        val args = invoke.parseArgs(CreateFolderArgs::class.java)
+        store.createFolder(args.root, args.relativePath)
+    }
+
+    @Command
     fun recoverRoot(invoke: Invoke) {
         val args = invoke.parseArgs(RootArgs::class.java)
         run(invoke, UUID.randomUUID().toString()) { store.recoverRoot(args.root) }
@@ -286,6 +314,8 @@ class DirectorySyncPlugin(private val activity: Activity) : Plugin(activity) {
             put("foregroundLifecycle", true)
             put("watch", false)
             put("stableIdentity", false)
+            put("recoverableRemoval", recoverable)
+            put("folderCreation", writable)
             put("supported", recoverable)
         }
     }

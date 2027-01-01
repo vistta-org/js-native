@@ -11,10 +11,12 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.NetworkSecurityPolicy
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.security.KeyStore
@@ -23,6 +25,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 @InvokeArg
 class KeyArgs {
@@ -30,8 +34,32 @@ class KeyArgs {
     lateinit var entropy: String
 }
 
+@InvokeArg
+class TrustArgs {
+    lateinit var host: String
+}
+
 @TauriPlugin
 class DeviceEnginePlugin(private val activity: Activity) : Plugin(activity) {
+
+    // The roots and the cleartext rule of the app's network security configuration, for the Rust HTTP client.
+    @Command
+    fun trust(invoke: Invoke) {
+        try {
+            val host = invoke.parseArgs(TrustArgs::class.java).host
+            val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            factory.init(null as KeyStore?)
+            val certificates = JSArray()
+            factory.trustManagers.filterIsInstance<X509TrustManager>().first().acceptedIssuers
+                .forEach { certificates.put(hex(it.encoded)) }
+            val result = JSObject()
+            result.put("cleartext", NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host))
+            result.put("certificates", certificates)
+            invoke.resolve(result)
+        } catch (error: Exception) {
+            invoke.reject(error.message ?: error.javaClass.simpleName)
+        }
+    }
 
     @Command
     fun available(invoke: Invoke) {

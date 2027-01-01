@@ -14,5 +14,7 @@ permissions = [
   "allow-write-chunk",
   "allow-commit-write",
   "allow-abort-write",
+  "allow-remove-entry",
+  "allow-create-folder",
   "allow-recover-root",
 ]
