@@ -198,7 +198,8 @@ pub fn probe_root(root: String) -> Result<RootCapabilities, String> {
         stable_identity: cfg!(unix),
         recoverable_removal: true,
         folder_creation: true,
-        supported: true,
+        // Only Windows and Linux are supported desktop targets; other systems must not enable a rule.
+        supported: cfg!(any(windows, target_os = "linux")),
     })
 }
 
